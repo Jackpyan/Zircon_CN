@@ -172,6 +172,21 @@
             <strong style="@(Perf.BreakerOpen ? "color:var(--red);" : "")">@Perf.BreakerText</strong>
             <span class="field-note">本次触发 @Perf.BreakerTripCount 次 · 最近 @Perf.BreakerOpenedText</span>
         </div>
+
+        @* 2026-11-29 用户要求：补装备按钮放这里（「全局熔断」右边本来是空的）。
+           装备写装备槽、不占背包；候选池 = 最高分×85% 内随机；只换空槽/耐久0/评分<候选30%。 *@
+        <div class="config-field" style="grid-column: span 2;">
+            <span>补装备 <em>按职业+等级</em></span>
+            <div class="control-cluster" style="margin:0;">
+                <RadzenButton Text="预演" Icon="preview" ButtonStyle="ButtonStyle.Light"
+                              Click="() => GrantGear(true)"
+                              Disabled="@(GameServer.State != GameServerState.Running)" />
+                <RadzenButton Text="执行" Icon="checkroom" ButtonStyle="ButtonStyle.Primary"
+                              Click="() => GrantGear(false)"
+                              Disabled="@(GameServer.State != GameServerState.Running)" />
+            </div>
+            <span class="field-note">只补空槽 / 耐久 0 / 评分低于候选 30% 的槽位；预演不写库</span>
+        </div>
     </div>
 
     @* 传送参数必须和行内「传送」按钮同屏 —— 放在「上线管理」tab 里时，
@@ -218,19 +233,20 @@
                 <table class="admin-table bot-live-table">
                     <thead>
                         <tr>
-                            <th style="width:34px;">#</th>
-                            <th style="width:92px;">角色</th>
+                            <th style="width:44px;">#</th>
+                            <th style="width:96px;">角色</th>
                             <th style="width:44px;">职业</th>
                             <th style="width:52px;">等级</th>
-                            <th style="width:120px;">行会</th>
+                            <th style="width:110px;">行会</th>
+                            <th style="width:96px;">组队</th>
                             <th style="width:78px;">HP</th>
                             <th style="width:72px;">MP</th>
                             <th style="width:86px;">地图</th>
-                            <th style="width:60px;">坐标</th>
+                            <th style="width:82px;">坐标</th>
                             <th style="width:76px;">状态</th>
                             <th style="width:42px;">击杀</th>
                             <th style="width:42px;">复活</th>
-                            <th style="width:54px;">在线</th>
+                            <th style="width:64px;">在线</th>
                             <th style="width:76px;">金币</th>
                             <th style="width:90px;">负重</th>
                             <th style="width:58px;">装备持久</th>
@@ -258,6 +274,9 @@
                                     </div>
                                 </td>
                                 <td title="@row.GuildText">@GuildShort(row.GuildText)</td>
+                                @* 组队列（2026-11-25）：显示「队长 6人 / 护卫 6人 / 队员 6人 / 无」。
+                                   人数是队伍当前成员数，掉线会实时变小；完整说明在 title。 *@
+                                <td title="@row.TeamDetail">@row.TeamText</td>
                                 <td>
                                     <div class="cell-stack">
                                         <b>@row.CurrentHealth / @row.MaxHealth</b>
@@ -1282,6 +1301,58 @@
     </div>
 }
 
+@* 补装备结果弹窗（2026-11-29 用户要求：格式化 + 关闭按钮 + 跟页面同风格） *@
+@if (_gearResult != null)
+{
+    <div class="gear-modal-backdrop" @onclick="CloseGearDialog"></div>
+
+    <div class="gear-modal" @onclick:stopPropagation="true">
+        <div class="gear-modal-head">
+            <span>@_gearResult.Title</span>
+            <button type="button" class="gear-modal-close" @onclick="CloseGearDialog" title="关闭">✕</button>
+        </div>
+
+        <div class="gear-modal-body">
+            <div class="gear-modal-summary @(_gearResult.Ok ? "" : "is-error")">
+                @_gearResult.Summary
+            </div>
+
+            @if (_gearResult.Reports.Count == 0 && _gearResult.Ok)
+            {
+                <div class="gear-modal-empty">所有假人的装备都已达标，无需更换。</div>
+            }
+            else
+            {
+                <div class="gear-modal-list">
+                    @foreach (BotGearService.BotGearReport report in _gearResult.Reports)
+                    {
+                        <div class="gear-modal-card">
+                            <div class="gear-modal-card-head">
+                                <b>@report.Name</b>
+                                <span>Lv@(report.Level) · @report.Class</span>
+                                <em>@report.Changes.Count 处</em>
+                            </div>
+                            <ul>
+                                @foreach (string change in report.Changes)
+                                {
+                                    <li>@change</li>
+                                }
+                            </ul>
+                        </div>
+                    }
+                </div>
+            }
+        </div>
+
+        <div class="gear-modal-foot">
+            <span class="gear-modal-hint">
+                @(_gearResult.DryRun ? "预演：没有写库，确认无误后再点「执行」" : "已写入角色装备栏")
+            </span>
+            <button type="button" class="gear-modal-btn" @onclick="CloseGearDialog">关闭</button>
+        </div>
+    </div>
+}
+
 @code {
     private const int TabOverview = 0;
     private const int TabManage = 1;
@@ -1316,6 +1387,7 @@
                 || (r.State ?? string.Empty).Contains(q, StringComparison.OrdinalIgnoreCase)
                 || (r.Phase ?? string.Empty).Contains(q, StringComparison.OrdinalIgnoreCase)
                 || (r.Detail ?? string.Empty).Contains(q, StringComparison.OrdinalIgnoreCase)
+                || (r.TeamText ?? string.Empty).Contains(q, StringComparison.OrdinalIgnoreCase)
                 || (r.LastError ?? string.Empty).Contains(q, StringComparison.OrdinalIgnoreCase));
         }
     }
@@ -1440,6 +1512,9 @@
 
     private string _message = string.Empty;
     private bool _messageOk = true;
+
+    /// <summary>补装备弹窗数据（null = 不显示）。</summary>
+    private BotGearDialogResult? _gearResult;
     private string _namesPath = string.Empty;
     private int _nameCount;
     private int _chatCount;
@@ -2013,6 +2088,18 @@
 
         Report(result);
     }
+
+    /// <summary>按「职业 + 等级」给全部在线假人补装备（2026-11-29 方案 B），结果走弹窗。</summary>
+    private async Task GrantGear(bool dryRun)
+    {
+        BotGearDialogResult result = await Admin.GrantGearAsync(dryRun, _user, null);
+
+        _gearResult = result;
+
+        if (!result.Ok) Report(BotCommandResult.Fail(result.Summary));
+    }
+
+    private void CloseGearDialog() => _gearResult = null;
 
     #region P5-4 水位参数
 

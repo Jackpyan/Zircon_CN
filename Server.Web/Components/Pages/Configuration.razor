@@ -43,40 +43,104 @@
     <div class="alert @(HasError ? "danger" : "success")">@Message</div>
 }
 
-<div class="config-sections">
+@* 2026-11-28 用户要求：大类做成标签，选哪个只显示哪个分类的配置（原来 10 个 details 全堆在一页）。 *@
+<div class="entity-switcher config-tabs">
     @foreach (ConfigurationSectionModel configSection in Sections)
     {
-        <details class="config-section" open="@(configSection.Name is "Network" or "System" or "AdminWeb")">
-            <summary><span>@configSection.DisplayName</span><small>@configSection.Fields.Count 项</small></summary>
-            <div class="config-grid">
-                @foreach (ConfigurationField field in configSection.Fields)
-                {
-                    <label class="config-field">
-                        <span>@field.DisplayName <em>@field.ApplyMode</em></span>
-                        @if (field.ValueType == typeof(bool))
-                        {
-                            <select value="@Values[field.Name]" @onchange="e => SetValue(field.Name, e.Value?.ToString())">
-                                <option value="True">是</option>
-                                <option value="False">否</option>
-                            </select>
-                        }
-                        else
-                        {
-                            <input type="@(field.IsSecret ? "password" : "text")"
-                                   value="@Values[field.Name]"
-                                   placeholder="@(field.IsSecret ? "留空保持原值" : null)"
-                                   @onchange="e => SetValue(field.Name, e.Value?.ToString())" />
-                        }
-                    </label>
-                }
-            </div>
-        </details>
+        <button class="@(configSection.Name == _activeSection ? "active" : null)"
+                @onclick="() => _activeSection = configSection.Name">
+            @configSection.DisplayName <small>@configSection.Fields.Count</small>
+        </button>
     }
 </div>
+
+@foreach (ConfigurationSectionModel configSection in Sections.Where(section => section.Name == _activeSection))
+{
+    <div class="config-section">
+        <div class="config-grid">
+            @foreach (ConfigurationField field in configSection.Fields)
+            {
+                <label class="config-field">
+                    <span>@field.DisplayName <em>@field.ApplyMode</em></span>
+                    @if (IsMapListField(field.Name))
+                    {
+                        @* 地图索引下拉多选（2026-11-28 用户定案）：
+                           收起时只显示「已勾选的地图名」，点右侧箭头展开全部地图（带勾选框），
+                           点页面其它地方自动收回。 *@
+                        <div class="map-picker">
+                            <button type="button" class="map-picker-toggle"
+                                    @onclick="() => ToggleMapPicker(field.Name)">
+                                <span>@DescribeMapList(field.Name)</span>
+                                <i>▾</i>
+                            </button>
+
+                            @if (_openMapField == field.Name)
+                            {
+                                <div class="map-picker-backdrop" @onclick="CloseMapPicker"></div>
+
+                                <div class="map-picker-panel">
+                                    <input class="map-picker-search"
+                                           placeholder="搜索地图名或索引…"
+                                           value="@_mapSearch"
+                                           @oninput="e => _mapSearch = e.Value?.ToString() ?? string.Empty" />
+
+                                    <div class="map-picker-list">
+                                        @foreach (MapOption option in FilteredMapOptions(field.Name))
+                                        {
+                                            <label class="map-picker-item">
+                                                <input type="checkbox"
+                                                       checked="@IsMapSelected(field.Name, option.Index)"
+                                                       @onchange="e => ToggleMap(field.Name, option.Index, e.Value is true)" />
+                                                <span>@option.Name <em>[@option.Index]</em></span>
+                                            </label>
+                                        }
+                                    </div>
+
+                                    <div class="map-picker-foot">
+                                        <span>已选 @SelectedMapCount(field.Name) 张</span>
+                                        <button type="button" @onclick="CloseMapPicker">完成</button>
+                                    </div>
+                                </div>
+                            }
+                        </div>
+                    }
+                    else if (field.ValueType == typeof(bool))
+                    {
+                        <select value="@Values[field.Name]" @onchange="e => SetValue(field.Name, e.Value?.ToString())">
+                            <option value="True">是</option>
+                            <option value="False">否</option>
+                        </select>
+                    }
+                    else
+                    {
+                        <input type="@(field.IsSecret ? "password" : "text")"
+                               value="@Values[field.Name]"
+                               placeholder="@(field.IsSecret ? "留空保持原值" : null)"
+                               @onchange="e => SetValue(field.Name, e.Value?.ToString())" />
+                    }
+                </label>
+            }
+        </div>
+    </div>
+}
 
 @code {
     private IReadOnlyList<ConfigurationSectionModel> Sections = [];
     private Dictionary<string, string?> Values = new(StringComparer.Ordinal);
+
+    /// <summary>当前选中的分类标签（2026-11-28）。</summary>
+    private string? _activeSection;
+
+    /// <summary>地图下拉选项（索引 + 地图名），服没启动时为空 → 退回文本框。</summary>
+    private IReadOnlyList<MapOption> MapOptions = [];
+
+    /// <summary>值是「地图索引列表」的配置项：走下拉多选，不显示原始索引串。</summary>
+    private static readonly HashSet<string> MapListFields = new(StringComparer.Ordinal)
+    {
+        nameof(Config.BotHuntMaps),
+        nameof(Config.BotAvoidMaps),
+        nameof(Config.BotTeamMaps),
+    };
     private string? Message;
     private bool HasError;
 
@@ -95,6 +159,111 @@
     {
         Sections = ConfigurationManager.Read();
         Values = Sections.SelectMany(section => section.Fields).ToDictionary(field => field.Name, field => (string?)field.Value);
+
+        MapOptions = ConfigurationManager.GetMapOptions();
+
+        if (string.IsNullOrEmpty(_activeSection) || Sections.All(section => section.Name != _activeSection))
+            _activeSection = Sections.FirstOrDefault()?.Name;
+    }
+
+    private bool IsMapListField(string name) => MapListFields.Contains(name) && MapOptions.Count > 0;
+
+    private static int[] ParseMapList(string? text) =>
+        (text ?? string.Empty)
+            .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Select(token => int.TryParse(token, out int index) ? index : -1)
+            .Where(index => index > 0)
+            .ToArray();
+
+    private bool IsMapSelected(string name, int index) =>
+        Values.TryGetValue(name, out string? text) && ParseMapList(text).Contains(index);
+
+    private int SelectedMapCount(string name) =>
+        Values.TryGetValue(name, out string? text) ? ParseMapList(text).Length : 0;
+
+    /// <summary>当前展开的下拉（字段名）；同一时间只开一个。</summary>
+    private string? _openMapField;
+
+    /// <summary>地图下拉里的搜索词（244 张图，没有搜索很难找）。</summary>
+    private string _mapSearch = string.Empty;
+
+    private void ToggleMapPicker(string name)
+    {
+        if (_openMapField == name)
+        {
+            _openMapField = null;
+            return;
+        }
+
+        _openMapField = name;
+        _mapSearch = string.Empty;
+    }
+
+    private void CloseMapPicker()
+    {
+        _openMapField = null;
+        _mapSearch = string.Empty;
+    }
+
+    /// <summary>勾选/取消一张图：增量更新，不重建整个列表（否则每勾一次面板会跳回顶部）。</summary>
+    private void ToggleMap(string name, int index, bool selected)
+    {
+        HashSet<int> indexes = ParseMapList(Values.GetValueOrDefault(name)).ToHashSet();
+
+        if (selected) indexes.Add(index);
+        else indexes.Remove(index);
+
+        Values[name] = string.Join(",", indexes.OrderBy(value => value));
+    }
+
+    /// <summary>
+    /// 某个地图字段**可见**的选项（2026-11-28 用户要求）：
+    /// <list type="bullet">
+    /// <item>「允许练级的地图」：排除「禁止进入的地图」里的图；</item>
+    /// <item>「组队目标地图」：只显示**洞穴类**，同样排除「禁止进入的地图」；</item>
+    /// <item>「禁止进入的地图」本身不做排除（否则会把自己选的藏起来）。</item>
+    /// </list>
+    /// </summary>
+    private IEnumerable<MapOption> VisibleMapOptions(string name)
+    {
+        IEnumerable<MapOption> options = MapOptions;
+
+        if (name != nameof(Config.BotAvoidMaps))
+        {
+            HashSet<int> avoid = ParseMapList(Values.GetValueOrDefault(nameof(Config.BotAvoidMaps))).ToHashSet();
+
+            options = options.Where(option => !avoid.Contains(option.Index));
+        }
+
+        if (name == nameof(Config.BotTeamMaps))
+            options = options.Where(option => option.IsCave);
+
+        return options;
+    }
+
+    private IEnumerable<MapOption> FilteredMapOptions(string name)
+    {
+        IEnumerable<MapOption> options = VisibleMapOptions(name);
+
+        if (string.IsNullOrWhiteSpace(_mapSearch)) return options;
+
+        string keyword = _mapSearch.Trim();
+
+        return options.Where(option =>
+            option.Name.Contains(keyword, StringComparison.OrdinalIgnoreCase)
+            || option.Index.ToString().Contains(keyword, StringComparison.Ordinal));
+    }
+
+    private string DescribeMapList(string name)
+    {
+        int[] indexes = ParseMapList(Values.GetValueOrDefault(name));
+
+        if (indexes.Length == 0) return "未选择";
+
+        Dictionary<int, string> lookup = MapOptions.ToDictionary(option => option.Index, option => option.Name);
+
+        return string.Join("、", indexes.Select(index =>
+            lookup.TryGetValue(index, out string? mapName) ? $"{mapName}[{index}]" : $"[{index}]"));
     }
 
     private void SetValue(string name, string? value) => Values[name] = value;

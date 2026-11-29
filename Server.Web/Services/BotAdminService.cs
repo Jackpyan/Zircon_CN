@@ -107,6 +107,22 @@ public sealed record BotPerf(
 }
 
 /// <summary>命令结果：成功与否 + 一句能直接显示给运营的中文。</summary>
+/// <summary>补装备弹窗结果（2026-11-29）：结构化数据，前端按块渲染。</summary>
+public sealed record BotGearDialogResult(
+    bool Ok,
+    string Title,
+    string Summary,
+    IReadOnlyList<BotGearService.BotGearReport> Reports,
+    bool DryRun)
+{
+    public static BotGearDialogResult Fail(string message) =>
+        new(false, "补装备失败", message, [], false);
+
+    public static BotGearDialogResult Success(string title, string summary,
+        IReadOnlyList<BotGearService.BotGearReport> reports, bool dryRun) =>
+        new(true, title, summary, reports, dryRun);
+}
+
 public sealed record BotCommandResult(bool Ok, string Message)
 {
     public static BotCommandResult Fail(string message) => new(false, message);
@@ -582,6 +598,48 @@ public sealed class BotAdminService(AdminAuditService audit, RuntimeDataService 
         catch (Exception ex)
         {
             return BotCommandResult.Fail($"重置失败：{ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// 按「职业 + 等级」给全部在线假人补一整套装备（2026-11-29 方案 B）。
+    /// <para>
+    /// 装备写装备槽、不占背包；负重按 <c>HandWeight</c>/<c>WearWeight</c> 校验；
+    /// 候选池 = 最高分 × 85% 内随机；只有「空槽 / 耐久 0 / 当前评分 &lt; 候选 30%」才换。
+    /// </para>
+    /// <para><paramref name="dryRun"/> = true 时只预演，不写库。</para>
+    /// </summary>
+    public async Task<BotGearDialogResult> GrantGearAsync(bool dryRun, ClaimsPrincipal? user, string? address)
+    {
+        if (!ServerRunning) return BotGearDialogResult.Fail("游戏服务器未运行。");
+
+        try
+        {
+            BotGearService.GearBatchResult batch = await SEnvir.InvokeOnGameThreadAsync(
+                () => BotGearService.ApplyToAllBots(dryRun));
+
+            audit.Record(
+                user?.Identity?.Name ?? "unknown",
+                dryRun ? "假人-补装备（预演）" : "假人-补装备",
+                string.Format("{0} {1} 个假人，共 {2} 件装备", dryRun ? "预演" : "执行", batch.Bots, batch.Changed),
+                address,
+                AdminPermissions.Describe(user),
+                "Success",
+                target: null,
+                reason: null,
+                userAgent: null);
+
+            string title = dryRun ? "补装备 · 预演结果" : "补装备 · 执行结果";
+
+            string summary = dryRun
+                ? string.Format("扫描 {0} 个在线假人，将补/换 {1} 件装备（本次未写库）", batch.Bots, batch.Changed)
+                : string.Format("已给 {0} 个在线假人补/换 {1} 件装备", batch.Bots, batch.Changed);
+
+            return BotGearDialogResult.Success(title, summary, batch.Reports, dryRun);
+        }
+        catch (Exception ex)
+        {
+            return BotGearDialogResult.Fail($"补装备失败：{ex.Message}");
         }
     }
 

@@ -41,6 +41,64 @@ public sealed class ConfigurationService(AdminAuditService audit, IGameServerCon
         return (ok, message);
     }
 
+    /// <summary>
+    /// 地图下拉选项（2026-11-28 用户要求）：配置里的「地图索引」字段太多，索引号记不住，
+    /// 后台改成「下拉多选 + 显示地图名」。
+    /// <para>
+    /// 数据来自游戏服已加载的 <c>SEnvir.MapInfoList</c>；服没启动时返回空表，
+    /// 前端会退化成原来的文本框（仍可手工填索引）。
+    /// </para>
+    /// </summary>
+    public IReadOnlyList<MapOption> GetMapOptions()
+    {
+        try
+        {
+            DBCollection<MapInfo>? list = SEnvir.MapInfoList;
+
+            if (list?.Binding == null) return [];
+
+            // 「洞穴类」判定：名字含洞穴/神殿/墓穴等关键词，且图里确实有**非 BOSS** 刷怪区。
+            // 组队目标图只在这些图里选（城镇/野外平原/纯 BOSS 图都不合适）。
+            HashSet<int> caveMaps = new();
+
+            if (SEnvir.RespawnInfoList?.Binding != null)
+            {
+                foreach (RespawnInfo respawn in SEnvir.RespawnInfoList.Binding)
+                {
+                    if (respawn?.Monster == null || respawn.Monster.IsBoss) continue;
+
+                    MapInfo? spawnMap = respawn.Region?.Map;
+
+                    if (spawnMap == null) continue;
+
+                    if (!IsCaveName(spawnMap.Description)) continue;
+
+                    caveMaps.Add(spawnMap.Index);
+                }
+            }
+
+            return list.Binding
+                .Where(map => map != null)
+                .OrderBy(map => map.Index)
+                .Select(map => new MapOption(
+                    map.Index,
+                    string.IsNullOrWhiteSpace(map.Description) ? $"地图 {map.Index}" : map.Description,
+                    caveMaps.Contains(map.Index)))
+                .ToArray();
+        }
+        catch
+        {
+            return [];
+        }
+    }
+
+    /// <summary>地图名是否属于「洞穴类」（洞穴 / 神殿 / 墓穴 / 地牢 …）。</summary>
+    private static readonly string[] CaveKeywords =
+        ["洞穴", "墓穴", "神殿", "地牢", "遗迹", "通道", "秘境", "窟", "塔", "宫", "殿", "穴", "陵", "巢"];
+
+    private static bool IsCaveName(string? name) =>
+        !string.IsNullOrWhiteSpace(name) && CaveKeywords.Any(keyword => name.Contains(keyword, StringComparison.Ordinal));
+
     public IReadOnlyList<ConfigurationSectionModel> Read()
     {
         lock (_sync)

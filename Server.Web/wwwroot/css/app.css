@@ -1,4 +1,4 @@
-:root {
+﻿:root {
     --ink: #090d0f;
     --panel: #111719;
     --panel-2: #171f22;
@@ -131,12 +131,38 @@ a { color: inherit; }
 .log-line span { color: var(--cyan); }
 .log-empty { color: #4c5b60; font: 11px var(--mono); }
 
+/* 2026-11-28：配置页分类标签（替代原来 10 个 details 堆一页） */
+.config-tabs { margin-bottom: 14px; }
+.config-tabs button small { margin-left: 6px; font: 10px var(--mono); opacity: .65; }
+/* 地图索引下拉多选（2026-11-28 用户定案）：
+   收起时只显示已勾选的地图名，点箭头展开带勾选框的列表，点别处自动收回。 */
+.map-picker { position: relative; min-width: 0; }
+.map-picker-toggle { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; min-width: 0; min-height: 38px; padding: 8px 10px; text-align: left; color: var(--text); border: 1px solid #334044; background: #0c1214; cursor: pointer; }
+.map-picker-toggle:hover { border-color: var(--cyan); }
+/* 收起态：跟原生 <select> 同尺寸，选中项太多就省略号截断（用户 2026-11-28 要求）。
+   flex 子项必须 min-width:0，否则 ellipsis 不生效（内容会撑开容器）。 */
+.map-picker-toggle span { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.map-picker-toggle i { flex: 0 0 auto; color: #8a989d; font-size: 10px; font-style: normal; }
+.map-picker-backdrop { position: fixed; inset: 0; z-index: 40; }
+.map-picker-panel { position: absolute; z-index: 41; top: calc(100% + 4px); left: 0; width: max(100%, 320px); padding: 8px; border: 1px solid var(--line); background: #0f1517; box-shadow: 0 12px 28px #000000a6; }
+.map-picker-search { margin-bottom: 6px; min-height: 32px; padding: 6px 8px; }
+.map-picker-list { max-height: 260px; overflow-y: auto; border-top: 1px solid #1e282b; }
+.map-picker-item { display: flex; align-items: center; gap: 8px; padding: 5px 6px; color: #aeb9bd; font-size: 12px; cursor: pointer; }
+.map-picker-item:hover { background: #16202210; color: var(--text); }
+.map-picker-item input { width: 14px; min-height: 14px; margin: 0; accent-color: var(--amber); }
+.map-picker-item em { color: #607177; font: normal 10px var(--mono); }
+.map-picker-foot { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding-top: 8px; margin-top: 6px; border-top: 1px solid #1e282b; color: #839399; font: 11px var(--mono); }
+.map-picker-foot button { padding: 5px 12px; color: #101517; border: 1px solid var(--amber); background: var(--amber); cursor: pointer; }
+
 .config-sections { display: grid; gap: 12px; }
 .config-section { border: 1px solid var(--line); background: var(--panel); }
 .config-section summary { cursor: pointer; display: flex; justify-content: space-between; padding: 16px 20px; color: var(--amber); font: 600 12px var(--mono); letter-spacing: .08em; }
 .config-section summary small { color: var(--muted); font-weight: 400; }
 .config-grid { display: grid; grid-template-columns: repeat(3, minmax(220px, 1fr)); gap: 16px; padding: 6px 20px 22px; }
-.config-field { display: grid; gap: 7px; }
+/* 2026-11-28：显式 minmax(0,1fr) —— 默认 auto 列会被 nowrap 内容撑成 max-content，
+   导致地图下拉的长串文字冲出格子、盖住右边一列（实测截图）。 */
+.config-field { display: grid; grid-template-columns: minmax(0, 1fr); gap: 7px; min-width: 0; }
+.config-grid > .config-field { min-width: 0; }
 .config-field > span { display: flex; justify-content: space-between; color: #aab6ba; font-size: 11px; }
 .config-field em, .editor-fields em { color: #607177; font: normal 9px var(--mono); }
 .config-field .field-note { color: #6d7d82; font-size: 10px; line-height: 1.4; }

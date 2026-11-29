@@ -1,4 +1,4 @@
-<!DOCTYPE html>
+﻿<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
     <meta charset="utf-8" />
@@ -7,7 +7,12 @@
     <link rel="icon" href="@Assets["favicon.svg"]" type="image/svg+xml" />
     <ResourcePreloader />
     <RadzenTheme Theme="material-dark" />
-    <link rel="stylesheet" href="@Assets["css/app.css"]" />
+    @* 2026-11-28：**换文件名 + 不用 @Assets 指纹**。
+   原因（实测）：`@Assets["css/app.css"]` 走构建期静态资源清单，运维替换 wwwroot 下的文件后，
+   浏览器拿到的仍是**构建时打进清单的旧内容**；而清单里的 `.br` 压缩变体更顽固（删了文件返回 0 字节，
+   整站变成无样式）。换一个没被压缩清单收录的新文件名，就能稳定从磁盘取明文 200。
+   **以后改样式：复制成新文件名（改版本号）并更新这一行即可。** *@
+    <link rel="stylesheet" href="css/app.v20261129.css" />
     <ImportMap />
     <HeadOutlet @rendermode="InteractiveServer" />
 </head>
