@@ -1049,7 +1049,8 @@ namespace Server.Bots
             return true;
         }
 
-        public static bool TryApplyPoison(PlayerObject player, MonsterObject monster)
+        public static bool TryApplyPoison(PlayerObject player, MonsterObject monster,
+            bool preferGreenWhenBothMissing = true)
         {
             if (player?.Character == null || monster == null) return false;
 
@@ -1076,8 +1077,21 @@ namespace Server.Bots
             bool needGreen = !HasGreenPoison(monster);
             bool needRed = !HasRedPoison(monster);
 
-            // 先补绿（持续伤害），绿齐了再补红（降防）。
-            bool wantGreen = needGreen;
+            // P59（2026-11-29 实测）：**两种都缺时交替补，不能永远绿优先**。
+            //
+            // 现场：道士补给快照里 `绿 8811 → 8806`（在消耗）、`红 5000 → 5000`（纹丝不动），
+            // 连续 5 条日志红粉一个没少 —— 红毒（降防）从来没上过。
+            // 原因：原来 `wantGreen = needGreen`，绿毒（持续伤害）持续时间比红毒短、怪又换得快，
+            // 每次检查都是「绿缺」→ 一直补绿 → 红毒永远排不上。
+            //
+            // 现在：两种都缺时按调用方传进来的交替位选（`preferGreenWhenBothMissing`），
+            // 只缺一种就补那一种。
+            bool wantGreen;
+
+            if (needGreen && needRed)
+                wantGreen = preferGreenWhenBothMissing;
+            else
+                wantGreen = needGreen;
 
             UserItem equipped = player.Equipment?[(int)EquipmentSlot.Poison];
 

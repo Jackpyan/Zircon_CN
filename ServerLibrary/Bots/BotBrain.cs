@@ -629,6 +629,15 @@ namespace Server.Bots
         /// </summary>
         private DateTime _nextLootBypassTime;
 
+        /// <summary>
+        /// 施毒术「两种毒都缺时先补哪种」（P59，2026-11-29）：每次调用翻转一次。
+        /// <para>
+        /// 原来永远先补绿，而绿毒持续时间比红毒短 → 每次检查都是「绿缺」→ 红毒一次都上不了
+        ///（实测补给快照里绿在掉、红 5000 纹丝不动）。交替后两种毒都能上。
+        /// </para>
+        /// </summary>
+        private bool _poisonAlternateGreen = true;
+
         /// <summary>施毒术补毒检查的下次允许时间（节流 200ms）。毒消失后 200ms 内补上，对战斗无感，避免每帧查技能表。</summary>
         private DateTime _nextPoisonCheckTime;
 
@@ -2555,7 +2564,7 @@ namespace Server.Bots
             {
                 _nextPoisonCheckTime = SEnvir.Now.AddMilliseconds(200);
 
-                if (BotSkills.TryApplyPoison(_player, monster))
+                if (BotSkills.TryApplyPoison(_player, monster, TakePoisonAlternation()))
                 {
                     MarkAttack();
                     LastMagic = BotText.Magic(MagicType.PoisonDust);
@@ -4060,8 +4069,20 @@ namespace Server.Bots
 
                     if (entranceCity == null) continue;
 
-                    // 传送目标改成入口城，最终目标仍是洞穴（到了入口城会再规划进洞）。
-                    _travelMap = entranceCity;
+                    // P62（2026-11-29 实测修正）：**入口城必须放进「中转队列」，不能当成最终目标**。
+                    //
+                    // 第一版写的是 `_travelMap = entranceCity` → 到了城就被判「已到达目标图」→ GoHunt
+                    // → 城是城镇、不在练级白名单 → `TryPickHuntPoint` 返回 false → `TryTravelToHuntMap`
+                    // → 又触发本分支 → 又传送到某个入口城…… **16 分钟跨图 271 次（17 次/分钟）**，
+                    // 5 支队伍 10 分钟只杀了 16 只（96/h）。
+                    //
+                    // 正确做法：`_travelMap` 保持「洞穴」，入口城塞进 `_travelHops`。
+                    // `ProcessTeleport` 对中转队列的处理是「到了就弹掉、下一帧继续下一跳，不转 GoHunt」，
+                    // 所以到了入口城会自动继续往洞穴走。
+                    _travelMap = caveMap;
+                    _travelVia = null;
+                    _travelHops.Clear();
+                    _travelHops.Add(entranceCity.Index);
 
                     BotLog.Info(Profile.Seq, string.Format(
                         "跨图(传送入口城)：{0}[{1}] → {2}[{3}] → 再走进 {4}[{5}]",
@@ -11742,7 +11763,7 @@ namespace Server.Bots
 
             // 道士补毒（2026-11-25 用户规格）：组队分支原来不补毒，导致道士「只放火符不放毒」。
             // TryApplyPoison 内部按需切换绿/红粉，两种都齐了会返回 false 继续往下打火符。
-            if (_player.Class == MirClass.Taoist && BotSkills.TryApplyPoison(_player, target))
+            if (_player.Class == MirClass.Taoist && BotSkills.TryApplyPoison(_player, target, TakePoisonAlternation()))
             {
                 LastMagic = BotText.Magic(MagicType.PoisonDust);
                 return true;
@@ -12024,6 +12045,18 @@ namespace Server.Bots
         /// 现在隔一轮比对宠物数量：连续 3 次没涨就停 5 分钟。
         /// </para>
         /// </summary>
+        /// <summary>
+        /// 取一次「两种毒都缺时先补哪种」并翻转（P59）。
+        /// </summary>
+        private bool TakePoisonAlternation()
+        {
+            bool green = _poisonAlternateGreen;
+
+            _poisonAlternateGreen = !_poisonAlternateGreen;
+
+            return green;
+        }
+
         /// <summary>
         /// 从背包补充弹药（护身符 / 毒药）到装备槽（P55，2026-11-29）。
         /// <para>
