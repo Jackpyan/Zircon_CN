@@ -1104,6 +1104,20 @@ namespace Server.Models
         }
         public override void ProcessNameColour()
         {
+            // 2026-11-27 用户定案：**召唤兽的名字按技能等级上色**。
+            // 原来这里一律白色 → 所有宝宝名字一个颜色，看不出等级差别。
+            // `SummonLevel` 在召唤完成时由 `Magic.Level * 2` 写入（0/2/4/6 = 技能 0~3 级），
+            // 本方法每帧在 `Process()` 之后调用，颜色变了会广播 `S.ObjectNameColour`，客户端自动刷新。
+            if (PetOwner != null && SummonLevel > 0)
+            {
+                NameColour = SummonLevel >= 6 ? Color.Red          // 技能 3 级
+                           : SummonLevel >= 4 ? Color.Gold         // 技能 2 级
+                           : SummonLevel >= 2 ? Color.LightGreen   // 技能 1 级
+                           : Color.White;                          // 技能 0 级
+
+                return;
+            }
+
             NameColour = Color.White;
 
             if (SEnvir.Now < ShockTime)

@@ -796,6 +796,25 @@ namespace Server.Bots
         /// 超出范围返回 false，调用方退回走近砍。
         /// <para>会按目标元素抗性挑技能：被免疫的绝不放（放了也是 0 伤害 + 白扣蓝）。</para>
         /// </summary>
+        /// <summary>
+        /// 这个技能是不是 **AttackCast 型**（近战触发，必须走 `player.Attack(dir, type)`）？
+        /// <para>
+        /// 依据 <c>Models/Magics/**</c> 的实现逐个核对（2026-11-27）：
+        /// 战士 3 个、刺客 5 个是 AttackCast；其余（法师/道士全部、刺客的 MagicCast 系）都是 MagicCast。
+        /// </para>
+        /// <para>
+        /// ⚠️ 新增职业技能时，若它是 AttackCast 型，必须同时加进这里 —— 否则会被 `Magic()` 发出去，
+        /// 客户端 `GetMagicAnimation` 查不到动画就抛异常关窗口。
+        /// </para>
+        /// </summary>
+        private static bool IsAttackCastType(MagicType type)
+        {
+            if (type == MagicType.None) return false;
+
+            return Array.IndexOf(WarriorAttack, type) >= 0
+                   || Array.IndexOf(AssassinAttack, type) >= 0;
+        }
+
         public static bool TryCastAttack(PlayerObject player, MonsterObject monster, bool preferGroup = false)
         {
             if (player == null || monster == null) return false;
@@ -811,12 +830,39 @@ namespace Server.Bots
 
             if (!player.CanCast) return false;
 
+            MirDirection dir = Functions.DirectionFromPoint(player.CurrentLocation, monster.CurrentLocation);
+
+            // A（2026-11-27 客户端崩溃修复）：**AttackCast 型技能不能走 `Magic()`**。
+            // 现场：假人战士在战斗中 `Magic(Type = HalfMoon)` → 服务端发 `S.Magic` →
+            // 客户端 `SetAnimation → GetMagicAnimation(HalfMoon)` 查不到条目 →
+            // `NotImplementedException` → **客户端直接关闭窗口**（Debug/Client/Errors/2026-11-27.txt 14:52）。
+            //
+            // 客户端有两条动画路径：
+            //   `GetAttackAnimation`（近战，`HalfMoon → Combat4` 存在）← 走 `Attack(dir, type)`
+            //   `GetMagicAnimation` （施法，没有 HalfMoon）      ← 走 `Magic()`
+            // 上游（C 端）同样如此，所以这不是移植缺失，是**我们发包路径用错了**。
+            //
+            // AttackCast 型清单（逐个核对 Models/Magics 的实现得出）：
+            //   战士：Thrusting / HalfMoon / DestructiveSurge（全部 3 个）
+            //   刺客：FullBloom / WhiteLotus / RedLotus / SweetBrier / FlameSplash（5 个）
+            // 其余职业（法师 29、道士 13、刺客的 Hemorrhage 等）全是 MagicCast，走 `Magic()` 正常。
+            if (IsAttackCastType(type))
+            {
+                // 近战技能：必须贴身（`AttackCast` 只对 1 格内目标生效）。
+                if (distance > 1) return false;
+                if (!player.CanAttack) return false;
+
+                player.Attack(dir, type);
+
+                return true;
+            }
+
             player.Magic(new C.Magic
             {
                 Type = type,
                 Target = monster.ObjectID,
                 Location = monster.CurrentLocation,
-                Direction = Functions.DirectionFromPoint(player.CurrentLocation, monster.CurrentLocation),
+                Direction = dir,
             });
 
             return true;
@@ -838,6 +884,171 @@ namespace Server.Bots
         /// <b>目标还缺毒</b>（两种都齐了就不浪费）、<b>冷却/蓝够</b>。
         /// </para>
         /// </summary>
+        /// <summary>
+        /// 给队友（或自己）补血（2026-11-25，组队 P4）。
+        /// <para>
+        /// <b>为什么假人能治队友</b>：<c>Heal.MagicCast</c> 用的是 <c>Player.CanHelpTarget(target)</c>，
+        /// 而 Peace 攻击模式下 <c>CanHelpTarget</c> 对**所有玩家**返回 true —— 所以治疗队友天然可行，
+        /// 不需要额外改引擎（这也是「和平模式」带来的额外好处）。
+        /// </para>
+        /// <para>
+        /// 三道门：目标没满血、目标身上没有 <c>BuffType.Heal</c>（否则白放）、
+        /// 蓝/冷却/施法状态都就绪。<paramref name="preferMass"/> 时优先群体治疗，
+        /// 没学群疗自动退回单疗。
+        /// </para>
+        /// </summary>
+        /// <param name="note">失败原因（日志用），成功时是技能名。</param>
+        /// <summary>
+        /// 道士复活术（M7，2026-11-26）：对**同队尸体**施放。
+        /// <para>
+        /// 三个前置：① 已学 `MagicType.Resurrection`（引擎不校验，假人必须自己判）；
+        /// ② 护身符 ≥1 且 Shape=1（`Resurrection.MagicCast` 会 `UseAmulet(1, 1)`）；
+        /// ③ 尸体同图且在 `Globals.MagicRange` 内。
+        /// </para>
+        /// <para>成功率 25% + 25%×技能等级，失败是正常的，交给调用方重试直到 20 秒窗口结束。</para>
+        /// </summary>
+        public static bool TryResurrect(PlayerObject healer, PlayerObject target, out string note)
+        {
+            note = null;
+
+            if (healer?.Character == null || target?.Character == null) return false;
+            if (healer.Class != MirClass.Taoist) return false;
+            if (healer.Dead || target.Node == null || !target.Dead) return false;
+
+            if (!healer.GetMagic(MagicType.Resurrection, out MagicObject magic))
+            {
+                note = "没学复活术";
+                return false;
+            }
+
+            if (!magic.CanUseMagic())
+            {
+                note = "技能等级不足";
+                return false;
+            }
+
+            UserItem amulet = healer.Equipment[(int)EquipmentSlot.Amulet];
+
+            if (amulet == null || amulet.Info.ItemType != ItemType.Amulet || amulet.Count < 1 || amulet.Info.Shape != 1)
+            {
+                note = "没有护身符";
+                return false;
+            }
+
+            if (!magic.CheckCost())
+            {
+                note = "蓝不够";
+                return false;
+            }
+
+            if (SEnvir.Now < magic.Magic.Cooldown)
+            {
+                note = "冷却中";
+                return false;
+            }
+
+            if (!healer.CanCast)
+            {
+                note = "动作中";
+                return false;
+            }
+
+            if (healer.CurrentMap != target.CurrentMap
+                || BotNavigator.Distance(healer.CurrentLocation, target.CurrentLocation) > Globals.MagicRange)
+            {
+                note = "距离过远";
+                return false;
+            }
+
+            healer.Magic(new C.Magic
+            {
+                Type = MagicType.Resurrection,
+                Target = target.ObjectID,
+                Location = target.CurrentLocation,
+                Direction = Functions.DirectionFromPoint(healer.CurrentLocation, target.CurrentLocation),
+            });
+
+            note = "复活术";
+
+            return true;
+        }
+
+        public static bool TryHeal(PlayerObject healer, PlayerObject target, bool preferMass, out string note)
+        {            note = null;
+
+            if (healer?.Character == null || target?.Character == null) return false;
+            if (healer.Class != MirClass.Taoist) return false;
+            if (healer.Dead || target.Dead || target.Node == null) return false;
+
+            if (target.CurrentHP >= target.Stats[Stat.Health])
+            {
+                note = "满血";
+                return false;
+            }
+
+            if (target.Buffs.Any(x => x.Type == BuffType.Heal))
+            {
+                note = "正在治疗";
+                return false;
+            }
+
+            MagicType type = preferMass ? MagicType.MassHeal : MagicType.Heal;
+
+            if (!healer.GetMagic(type, out MagicObject magic))
+            {
+                type = preferMass ? MagicType.Heal : MagicType.MassHeal;
+
+                if (!healer.GetMagic(type, out magic))
+                {
+                    note = "没学治疗";
+                    return false;
+                }
+            }
+
+            if (!magic.CanUseMagic())
+            {
+                note = "技能等级不足";
+                return false;
+            }
+
+            if (!magic.CheckCost())
+            {
+                note = "蓝不够";
+                return false;
+            }
+
+            if (SEnvir.Now < magic.Magic.Cooldown)
+            {
+                note = "冷却中";
+                return false;
+            }
+
+            if (!healer.CanCast)
+            {
+                note = "动作中";
+                return false;
+            }
+
+            if (BotNavigator.Distance(healer.CurrentLocation, target.CurrentLocation) > Globals.MagicRange)
+            {
+                note = "距离过远";
+                return false;
+            }
+
+            healer.Magic(new C.Magic
+            {
+                // 群疗按「位置」生效（MagicCast 遍历 location 周围 2 格），不需要 Target。
+                Type = type,
+                Target = type == MagicType.MassHeal ? 0u : target.ObjectID,
+                Location = target.CurrentLocation,
+                Direction = Functions.DirectionFromPoint(healer.CurrentLocation, target.CurrentLocation),
+            });
+
+            note = type == MagicType.MassHeal ? "群体治疗" : "治疗术";
+
+            return true;
+        }
+
         public static bool TryApplyPoison(PlayerObject player, MonsterObject monster)
         {
             if (player?.Character == null || monster == null) return false;
@@ -853,8 +1064,31 @@ namespace Server.Bots
 
             if (!HasAmmo(player, MagicType.PoisonDust)) return false;
 
-            // 两种毒都齐了，不用补。
+            // 两种毒都齐了，不用补 → 去打（灵魂火符等）。
             if (HasBothPoisons(monster)) return false;
+
+            // **按需切换毒药粉 + 只补缺的那种**（2026-11-25 用户定的规格）。
+            //
+            // 引擎 `UsePoison` 返回的是**当前装备的毒药粉物品的 Shape**（0 = 绿毒，非 0 = 红毒），
+            // 一次只能装一种粉。所以流程是：
+            //   缺绿 → 换绿粉 → 放绿毒；绿齐了缺红 → 换红粉 → 放红毒；两种都齐 → 换回绿粉去打火符。
+            // 换粉那一帧直接返回（装备切换要走 ItemMove，下一帧才生效）。
+            bool needGreen = !HasGreenPoison(monster);
+            bool needRed = !HasRedPoison(monster);
+
+            // 先补绿（持续伤害），绿齐了再补红（降防）。
+            bool wantGreen = needGreen;
+
+            UserItem equipped = player.Equipment?[(int)EquipmentSlot.Poison];
+
+            bool equippedReady = equipped?.Info != null && equipped.Info.ItemType == ItemType.Poison;
+            bool equippedIsGreen = equippedReady && equipped.Info.Shape == 0;
+
+            if (!equippedReady || equippedIsGreen != wantGreen)
+            {
+                // 换粉（本帧算已处理，下一帧再施毒）；没有那种粉就直接放弃，去打别的技能。
+                return BotActions.TrySwapPoisonDust(player, wantGreen);
+            }
 
             int distance = BotNavigator.Distance(player.CurrentLocation, monster.CurrentLocation);
 
@@ -914,18 +1148,36 @@ namespace Server.Bots
             if (player.Class != MirClass.Taoist) return MagicType.None;
             if (player.Dead) return MagicType.None;
 
-            // 守卫区不召：安全区（城市/守卫区域）没有战斗需求，不浪费蓝和护身符。
+            // 2026-11-27 用户定案：**安全区（以及整个城镇图）不补召**。
+            // 原来只判 `InSafeZone（是否站在安全区格上）`，但安全区**周围有守卫巡逻**，
+            // 在圈边召出来的宝宝会被守卫直接打死 —— 白烧蓝和护身符。
+            // 改成「本图有安全区（城镇图）就不召」，洞穴/野外图照常补召。
             if (BotPerception.InSafeZone(player)) return MagicType.None;
+            if (BotPerception.HasSafeZone(player.CurrentMap?.Info)) return MagicType.None;
 
             // 宠物位未满：引擎上限 2 只，满了不召（宠物活着占位 = 不需要补召）。
             if (player.Pets != null && player.Pets.Count >= 2) return MagicType.None;
 
-            // 技能选择：优先神兽，不可用退骷髅。
+            // P50（2026-11-29 实测）：**缺哪种召哪种**，两种都在就不召。
+            //
+            // 引擎 `SummonShinsu.MagicComplete` 的逻辑是：
+            //   已有**同种**宠物 → `PetRecall()`（把宠物召回身边），**不新增**。
+            // 所以「已有神兽还召神兽」= 每秒把宠物召回一次，白烧 5 个护身符 + 蓝。
+            // 现场 雷霆（BOT#25，39 级道士）15:30 后召唤 258 次、宠物始终 1 只、
+            // 蓝从 321 掉到 201，就是这个循环。
+            //
+            // 神兽与骷髅是**不同 MonsterInfo**，可以同时存在（引擎上限 2 只）——
+            // 所以正确做法是：有神兽缺骷髅就召骷髅，有骷髅缺神兽就召神兽，两只都在就不召。
+            bool hasShinsu = player.Pets != null
+                             && player.Pets.Any(pet => pet?.MonsterInfo?.Flag == MonsterFlag.Shinsu);
+            bool hasSkeleton = player.Pets != null
+                               && player.Pets.Any(pet => pet?.MonsterInfo?.Flag == MonsterFlag.Skeleton);
+
             MagicType type = MagicType.None;
 
-            if (player.GetMagic(MagicType.SummonShinsu, out MagicObject shinsu) && SummonReady(player, shinsu))
+            if (!hasShinsu && player.GetMagic(MagicType.SummonShinsu, out MagicObject shinsu) && SummonReady(player, shinsu))
                 type = MagicType.SummonShinsu;
-            else if (player.GetMagic(MagicType.SummonSkeleton, out MagicObject skeleton) && SummonReady(player, skeleton))
+            else if (!hasSkeleton && player.GetMagic(MagicType.SummonSkeleton, out MagicObject skeleton) && SummonReady(player, skeleton))
                 type = MagicType.SummonSkeleton;
 
             if (type == MagicType.None) return MagicType.None;

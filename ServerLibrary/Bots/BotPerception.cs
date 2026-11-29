@@ -1931,25 +1931,53 @@ namespace Server.Bots
         {
             HashSet<ItemType> types = new HashSet<ItemType>();
 
-            void Collect(NPCPage page)
+            // P26（2026-11-28）：**递归遍历整棵对话树**（深度上限 30，防环），
+            // 与 tools/npcq --repair 同口径。原来只看入口页 + 一层按钮，漏掉深层修理页。
+            HashSet<NPCPage> seen = new HashSet<NPCPage>();
+
+            void Walk(NPCPage page, int depth)
             {
-                if (page?.DialogType != NPCDialogType.Repair || page.Types == null) return;
+                if (page == null || depth > 30 || !seen.Add(page)) return;
 
-                foreach (NPCType type in page.Types)
+                if (page.DialogType == NPCDialogType.Repair && page.Types != null)
                 {
-                    if (type == null) continue;
+                    foreach (NPCType type in page.Types)
+                    {
+                        if (type == null) continue;
 
-                    types.Add(type.ItemType);
+                        types.Add(type.ItemType);
+                    }
+                }
+
+                if (page.SuccessPage != null && page.SuccessPage != page)
+                    Walk(page.SuccessPage, depth + 1);
+
+                if (page.Buttons != null)
+                {
+                    foreach (NPCButton button in page.Buttons)
+                    {
+                        NPCPage destination = button?.DestinationPage;
+
+                        if (destination == null || destination == page) continue;
+
+                        Walk(destination, depth + 1);
+                    }
+                }
+
+                if (page.Checks != null)
+                {
+                    foreach (NPCCheck check in page.Checks)
+                    {
+                        NPCPage next = check?.Page;
+
+                        if (next == null || next == page) continue;
+
+                        Walk(next, depth + 1);
+                    }
                 }
             }
 
-            Collect(npc.EntryPage);
-
-            if (npc.EntryPage?.Buttons != null)
-            {
-                foreach (NPCButton button in npc.EntryPage.Buttons)
-                    Collect(button.DestinationPage);
-            }
+            Walk(npc.EntryPage, 0);
 
             return types;
         }
@@ -2098,6 +2126,42 @@ namespace Server.Bots
             return _repairMapsByType.TryGetValue(itemType, out List<MapInfo> found) ? found : new List<MapInfo>();
         }
 
+        /// <summary>
+        /// **所有**有修理页的 NPC 所在的地图（P26，2026-11-28）。
+        /// <para>
+        /// 兜底用：全服只有 4 个 <c>Repair</c> 页，而且它们的 <c>Types</c> 里可能没标全
+        ///（实测 `RepairMapsFor(Weapon)` 返回空 → 武器永远修不了 → 组队修理 3 轮全空跑）。
+        /// 引擎的修理页本身并不按类型限制，所以类型找不到时退到这份全量表。
+        /// </para>
+        /// </summary>
+        public static List<MapInfo> AllRepairMaps()
+        {
+            if (_allRepairMaps != null) return _allRepairMaps;
+
+            List<MapInfo> maps = new List<MapInfo>();
+
+            foreach (NPCInfo npc in SEnvir.NPCInfoList.Binding)
+            {
+                MapInfo map = npc?.Region?.Map;
+
+                if (map == null) continue;
+                if (!HasRepairPage(npc)) continue;
+                if (maps.Contains(map)) continue;
+
+                maps.Add(map);
+            }
+
+            if (maps.Count == 0) return maps;   // 数据没加载完，不缓存
+
+            maps.Sort((a, b) => a.Index.CompareTo(b.Index));
+
+            _allRepairMaps = maps;
+
+            return maps;
+        }
+
+        private static List<MapInfo> _allRepairMaps;
+
         /// <summary>这个 NPC 收不收这类东西（查它入口页一层按钮的目标页）。</summary>
         public static bool AcceptsType(NPCInfo npc, ItemType itemType)
         {
@@ -2119,7 +2183,10 @@ namespace Server.Bots
 
             if (RepairCache.TryGetValue(npc, out bool cached)) return cached;
 
-            bool result = FindRepairPage(npc.EntryPage) != null || HasRepairButton(npc.EntryPage);
+            // P26（2026-11-28 实测）：**必须递归**。原来只看「入口页 + 一层按钮」，
+            // 而武器店的修理页在更深层（入口页 → 服务页 → 修理页）→ 判 false →
+            // `RepairMapsFor(Weapon)` 返回空 → 组队修理三轮全在「没有任何地图收 武器」空跑。
+            bool result = CollectRepairTypes(npc).Count > 0;
 
             RepairCache[npc] = result;
 

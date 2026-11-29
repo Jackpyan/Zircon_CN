@@ -356,6 +356,13 @@ namespace Server.Bots
 
             PlayerObject player = Connection.Player;
 
+            // 和平攻击模式（2026-11-25）：假人**不攻击任何玩家**（含红名、含他人宠物/傀儡）。
+            // 每次上线强制覆盖数据库里的旧值 —— 假人角色是历史数据，不能假设 AttackMode 还是默认 Peace。
+            // 引擎语义：Peace 下 CanAttackTarget 对所有玩家返回 false、CanHelpTarget 返回 true，
+            // 所以打怪与治疗队友都不受影响，只有「打人」被彻底关掉。
+            if (Config.BotAttackModePeace)
+                player.AttackMode = AttackMode.Peace;
+
             player.Bot = new BotBrain(player, Profile);
             Brain = player.Bot;
 

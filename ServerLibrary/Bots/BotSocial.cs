@@ -8,6 +8,7 @@ using Server.Models;
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Text;
 
 namespace Server.Bots
 {
@@ -49,11 +50,353 @@ namespace Server.Bots
         /// <summary>每轮社交扫描的入口（由 BotRoster 调用）。</summary>
         public static void Process()
         {
+            // 和平攻击模式巡检（2026-11-25）：后台改开关后 10 秒内对**所有在线假人**生效，
+            // 不用等它们下次上线。这个也不受社交总开关影响。
+            ProcessAttackMode();
+
+            // 组队协同（P0，2026-11-25）**独立于社交总开关**：
+            // 它影响的是练级效率与死亡数，不是「城里有队伍」的观感，
+            // 所以 BotSocialEnabled=False 时也要跑（由 BotTeamEnabled 自己把关）。
+            if (Config.BotTeamEnabled)
+                BuildTeams();
+            // M12（2026-11-26）：**关掉组队开关时清一次**。
+            // Sweep 只在开关开启时跑，关闭后假人身上还挂着 `Team != null` →
+            // 既不走组队分支（被开关拦住），也不被旧 ProcessGroups 接收（它要求 Team == null），
+            // 变成谁都管不了的悬空态。这里补一次 Sweep 把引用清干净。
+            else if (BotTeam.All.Count > 0)
+                BotTeam.Sweep();
+
             if (!Config.BotSocialEnabled) return;
 
             ProcessGuilds();
-            ProcessGroups();
+
+            // 编队器接管时不再走旧的「随机两人一组」，否则两队人会被反复拆散重组。
+            if (!Config.BotTeamEnabled)
+                ProcessGroups();
         }
+
+        private static DateTime _nextAttackModeSweep = DateTime.MinValue;
+
+        /// <summary>
+        /// 把在线假人的攻击模式刷成 Peace（<see cref="Config.BotAttackModePeace"/>）。
+        /// <para>
+        /// 只在开关打开时动作；关掉开关**不主动改回**（可能有人手工设了别的模式，
+        /// 硬改回去反而会打架）。开关语义是「保证是和平」，不是「强制切换」。
+        /// </para>
+        /// </summary>
+        private static void ProcessAttackMode()
+        {
+            if (SEnvir.Now < _nextAttackModeSweep) return;
+
+            _nextAttackModeSweep = SEnvir.Now.AddSeconds(10);
+
+            if (!Config.BotAttackModePeace) return;
+
+            foreach (BotSession session in BotRoster.AllSessions)
+            {
+                if (!session.IsOnline) continue;
+
+                PlayerObject player = session.Connection?.Player;
+
+                if (player == null) continue;
+                if (player.AttackMode == AttackMode.Peace) continue;
+
+                player.AttackMode = AttackMode.Peace;
+            }
+        }
+
+        #region 组队协同（P0，2026-11-25）
+
+        private static DateTime _nextTeamBuild = DateTime.MinValue;
+
+        /// <summary>「BotTeamMaps 未配置」只提示一次（M17）。</summary>
+        private static bool _warnedNoTeamMap;
+
+        /// <summary>
+        /// 编队器：按职业配比凑固定队伍（默认 6 人：1 战 + 2 道 + 2 法 + 1 刺）。
+        /// <para>
+        /// <b>在哪里组队</b>：<b>安全区优先</b>（主城/村落，人都在这补给，最容易凑齐 6 人），
+        /// 野外只在周围 8 格没有活怪时兜底。<b>不限制地图</b> —— 队伍组好后由队长带队去目标图。
+        /// </para>
+        /// <para>
+        /// <b>为什么不在目标图组队</b>（2026-11-25 用户现场）：单人从主城走到石刻墓穴 2 层，
+        /// 半路必然被 1 层的怪围死；勉强到了人数也不够 5 人。所以改成「安全区组队 → 跟随过图」。
+        /// </para>
+        /// <para>
+        /// <b>降级规则</b>（方案 §3.3）：凑齐 6 人 → 完整编队；缺刺客或 1 个道士 → 5 人队；
+        /// 连 5 人都凑不齐 → 不组（3 人队抗伤位不足，比单刷更容易团灭）。
+        /// 没有近战（战士/刺客）当队长 → 不组。
+        /// </para>
+        /// </summary>
+        private static void BuildTeams()
+        {
+            if (SEnvir.Now < _nextTeamBuild) return;
+
+            _nextTeamBuild = SEnvir.Now.AddSeconds(45);
+
+            // M17（2026-11-26 自查）：**没有目标图就不组队**。
+            // `BotTeamMaps` 默认是空串 → `DestinationMap == null` →
+            // 队长在 `ProcessTeamLead` 的 `destination == null` 直接 return false，
+            // 队员在 `ProcessTeamFollow` 拿不到 target 也 return true ——
+            // 两边都停在原地、零日志，整队永久卡死且看不出原因。
+            if (BotTeam.ResolveDestinationMap() == null)
+            {
+                if (!_warnedNoTeamMap)
+                {
+                    _warnedNoTeamMap = true;
+
+                    BotLog.Info(0, "组队不启动：BotTeamMaps 未配置或地图索引不存在（配成 156,155 这样的地图号）");
+                }
+
+                return;
+            }
+
+            // 先清失效队伍（队长掉线/死亡/离队），再考虑新建。
+            BotTeam.Sweep();
+
+            // D-13（2026-11-27 实测）：**全局队伍数量上限**。
+            // 逻辑树 §1 一直写着 `BotTeamCount`（默认 3），但代码里从来没实现 →
+            // 编队器每 45 秒最多组 2 队、没有总量限制 → 队伍一路累积到 16 支（96 人）全挤在失乐园：
+            // 城里互相挡路 → 队员距离 >45 触发点名 → 队长反复 Idle→Travel，谁也走不出去。
+            int maxTeams = Math.Max(1, Config.BotTeamCount);
+
+            if (BotTeam.All.Count >= maxTeams) return;
+
+            int built = 0;
+
+            // 两轮（2026-11-25 P1-1 定案 A + 保底）：
+            //   轮 0 = 只认**比奇城**的战士当队长（集合最快：队员烧卷即到）
+            //   轮 1 = 上一轮一个都没组到 → 退化成「任意安全区」（保底，避免编队彻底停摆）
+            for (int pass = 0; pass < 2 && built == 0; pass++)
+            {
+                foreach (BotSession session in BotRoster.AllSessions)
+                {
+                    // 一轮最多组 2 队：6 人 × 2 = 12 次邀请 + 入队广播，同一帧里做太多会顶住主循环。
+                    // D-13：同时受全局上限约束（每建成一支就复查一次）。
+                    if (built >= 2) return;
+                    if (BotTeam.All.Count >= maxTeams) return;
+                    if (!session.IsOnline) continue;
+
+                    PlayerObject leader = session.Connection?.Player;
+
+                    if (leader?.Character == null) continue;
+                    if (leader.Bot == null) continue;
+                    if (leader.Bot.Team != null) continue;
+                    if (leader.GroupMembers != null) continue;
+                    if (leader.Dead) continue;
+                    if (leader.Level < Config.BotGroupMinLevel) continue;
+
+                    // 死亡冷却（2026-11-25 v2）：死后 5 分钟内不参与编队（复活+回城+补给需要时间）。
+                    if (InDeathCooldown(leader.Bot)) continue;
+
+                    MapInfo map = leader.CurrentMap?.Info;
+
+                    if (map == null) continue;
+
+                    // 队长必须是**战士**（2026-11-25 v2 定案）：没战士就不组队 ——
+                    // 实测刺客当队长抗不住，怪一围就团灭；宁可单刷等战士出现。
+                    if (leader.Class != MirClass.Warrior) continue;
+
+                    // 组队地点（2026-11-27 用户定案）：**队长只能在「有六合石 + 有安全区」的图发起组队**。
+                    //
+                    // 为什么两条都要：
+                    //   有安全区 → 全员回城后能进圈卖货/补给，不会被怪打断；
+                    //   有六合石 → 出发时全队能走同一条 4 跳传送路线（P2），不用各自跑图。
+                    // 不再限定失乐园 —— 任何满足条件的城都可以，减少单城拥挤（实测 96 人挤失乐园）。
+                    if (!BotPerception.InSafeZone(leader)) continue;
+
+                    if (!BotPerception.HasSafeZone(map)) continue;
+
+                    if (!BotTeleportGraph.HasNode(map.Index)) continue;
+
+                    List<PlayerObject> mates = PickTeamMates(leader);
+
+                    // 降级规则（2026-11-25 实测修复）：**凑够 5 人就能组**，不要求满编 6 人。
+                    // 原写法 `mates.Count + 1 < need(=6)`：PickTeamMates 最多给 5 人（2道2法1刺），
+                    // 缺刺客时只有 4 人 + 队长 = 5 < 6 → 直接跳过 → **永远组不起来**
+                    // （生产实测 22:20 之后 0 次组队，就是刺客都在队里/冷却）。
+                    int minNeed = Math.Max(5, Math.Max(2, Config.BotTeamMinSize));
+
+                    if (mates.Count + 1 < minNeed) continue;
+
+                    BuildOneTeam(leader, mates, map.Index);
+
+                    built++;
+                }
+            }
+        }
+
+        /// <summary>组一支队：逐个邀请 + 入队，成功后建 <see cref="BotTeam"/> 并分配角色。</summary>
+        private static void BuildOneTeam(PlayerObject leader, List<PlayerObject> mates, int mapIndex)
+        {
+            BotTeam team = BotTeam.Create(leader.Bot, mapIndex);
+
+            if (team == null) return;
+
+            team.Attach(leader.Bot, BotTeamRole.Leader);
+
+            StringBuilder names = new StringBuilder();
+
+            foreach (PlayerObject mate in mates)
+            {
+                leader.GroupInvite(mate.Name);
+
+                // GroupInvite 只挂邀请 + 发包，不会自动入队 —— 假人必须自己再调一次。
+                if (mate.GroupInvitation != null)
+                    mate.GroupJoin();
+
+                if (mate.GroupMembers == null) continue; // 被引擎拒绝（满员/屏蔽/已在队）
+
+                team.Attach(mate.Bot, RoleForClass(mate.Class));
+
+                if (names.Length > 0) names.Append("、");
+                names.Append(mate.Name);
+            }
+
+            // 兜底：实际入队不足最小人数（含队长）→ 整队解散，别留半支残队占着假人。
+            // M13（2026-11-26）：门槛改读配置，原来硬编码 5 —— 把 BotTeamMinSize 配成 4 也不生效。
+            int minSize = Math.Max(2, Config.BotTeamMinSize);
+
+            if (team.Members.Count < minSize)
+            {
+                if (leader.GroupMembers != null)
+                    leader.GroupLeave();
+
+                team.Disband(string.Format("凑不齐 {0} 人（实际 {1} 人）", minSize, team.Members.Count));
+                return;
+            }
+
+            BotLog.Info(leader.Bot.Profile.Seq, string.Format(
+                "组队成功：队长 {0}（{1}）+ {2}，共 {3} 人",
+                leader.Name, ClassName(leader.Class), names, team.Members.Count));
+        }
+
+        /// <summary>
+        /// 挑队员：同图、安全区、未组队、等级差在限内，按 2 道 + 2 法 + 1 刺 的顺序取。
+        /// <para>
+        /// 返回「除队长外」的成员。凑不齐时按降级规则少取（调用方再判总人数 ≥5）。
+        /// </para>
+        /// </summary>
+        private static List<PlayerObject> PickTeamMates(PlayerObject leader)
+        {
+            List<PlayerObject> taoists = new List<PlayerObject>();
+            List<PlayerObject> wizards = new List<PlayerObject>();
+            List<PlayerObject> assassins = new List<PlayerObject>();
+
+            int gap = Math.Max(1, Config.BotTeamMaxLevelGap);
+
+            foreach (BotSession session in BotRoster.AllSessions)
+            {
+                if (!session.IsOnline) continue;
+
+                PlayerObject mate = session.Connection?.Player;
+
+                if (mate == null || mate == leader) continue;
+                if (mate.Character == null) continue;
+                if (mate.GroupMembers != null) continue;
+                if (mate.GroupInvitation != null) continue;
+                if (mate.Dead) continue;
+                // 2026-11-25 v2：**招人不限同图** —— 未组队 + 等级满足就能招，
+                // 进组后队员自己烧回城卷回城补给、再靠拢队长（用户定案）。
+                if (Math.Abs(mate.Level - leader.Level) > gap) continue;
+
+                // 安全阀：只和假人组队，绝不邀请真人。
+                if (!mate.Connection.IsBot) continue;
+
+                if (mate.Bot == null || mate.Bot.Team != null) continue;
+                if (InDeathCooldown(mate.Bot)) continue;
+
+                switch (mate.Class)
+                {
+                    case MirClass.Taoist:
+                        taoists.Add(mate);
+                        break;
+                    case MirClass.Wizard:
+                        wizards.Add(mate);
+                        break;
+                    case MirClass.Assassin:
+                        assassins.Add(mate);
+                        break;
+                }
+            }
+
+            // 近的优先：从安全区中心跑过去组队，距离越近越不容易半路掉队。
+            SortByDistance(taoists, leader);
+            SortByDistance(wizards, leader);
+            SortByDistance(assassins, leader);
+
+            List<PlayerObject> picked = new List<PlayerObject>(5);
+
+            Take(taoists, 2, picked);
+            Take(wizards, 2, picked);
+            Take(assassins, 1, picked);
+
+            return picked;
+        }
+
+        private static void SortByDistance(List<PlayerObject> list, PlayerObject center)
+        {
+            if (list.Count < 2) return;
+
+            list.Sort((a, b) =>
+                BotNavigator.Distance(center.CurrentLocation, a.CurrentLocation)
+                    .CompareTo(BotNavigator.Distance(center.CurrentLocation, b.CurrentLocation)));
+        }
+
+        private static void Take(List<PlayerObject> from, int count, List<PlayerObject> into)
+        {
+            int take = Math.Min(count, from.Count);
+
+            for (int i = 0; i < take; i++)
+                into.Add(from[i]);
+        }
+
+        private static bool IsMeleeClass(MirClass cls)
+        {
+            return cls == MirClass.Warrior || cls == MirClass.Assassin;
+        }
+
+        /// <summary>是否在「死亡后不进队」冷却内（2026-11-25 v2）。</summary>
+        private static bool InDeathCooldown(BotBrain brain)
+        {
+            if (brain == null || brain.LastDeathTime == default) return false;
+
+            int minutes = Math.Max(1, Config.BotTeamDeathCooldownMinutes);
+
+            return SEnvir.Now - brain.LastDeathTime < TimeSpan.FromMinutes(minutes);
+        }
+
+        private static BotTeamRole RoleForClass(MirClass cls)
+        {
+            switch (cls)
+            {
+                case MirClass.Taoist:
+                    return BotTeamRole.Healer;
+                case MirClass.Assassin:
+                    return BotTeamRole.Guard;
+                default:
+                    return BotTeamRole.Dps;
+            }
+        }
+
+        private static string ClassName(MirClass cls)
+        {
+            switch (cls)
+            {
+                case MirClass.Warrior:
+                    return "战士";
+                case MirClass.Wizard:
+                    return "法师";
+                case MirClass.Taoist:
+                    return "道士";
+                case MirClass.Assassin:
+                    return "刺客";
+                default:
+                    return cls.ToString();
+            }
+        }
+
+        #endregion
 
         #region 组队（P3-2）
 

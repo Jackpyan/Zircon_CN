@@ -110,7 +110,9 @@ namespace Server.Envir
 
             try
             {
-                File.AppendAllText(PlatformPath.Resolve(@".\Logs.txt"), line + Environment.NewLine);
+                // 与运行期同一个分片规则（logs/ + 8 小时整点），否则停服那几行会落回旧 Logs.txt。
+                LogFiles.EnsureDirectory();
+                File.AppendAllText(LogFiles.CurrentPath, line + Environment.NewLine);
             }
             catch
             {
@@ -2069,6 +2071,12 @@ namespace Server.Envir
             }
         }
 
+        /// <summary>
+        /// 立即存库（2026-11-29）。后台运维操作（补装备等）改完角色数据后调用，
+        /// 避免「改完 → 未到周期存库 → 重启」导致改动丢失。
+        /// </summary>
+        public static void SaveNow() => Save(false);
+
         private static void Save(bool shutdown = false)
         {
             if (Session == null) return;
@@ -2134,7 +2142,9 @@ namespace Server.Envir
         }
         private static void WriteLogs()
         {
-            var logPath = PlatformPath.Resolve(@".\Logs.txt");
+            // 2026-11-25：主日志改为「logs/ 目录 + 8 小时整点分片」（见 LogFiles）。
+            // 文件名例：20261125_0800-1600.log；中间的 - 是连接符，不是减法。
+            var logPath = LogFiles.CurrentPath;
             var chatLogPath = PlatformPath.Resolve(@".\Chat Logs.txt");
 
             List<string> lines = new List<string>();
@@ -2144,7 +2154,18 @@ namespace Server.Envir
                 lines.Add(line);
             }
 
-            File.AppendAllLines(logPath, lines);
+            try
+            {
+                if (lines.Count > 0)
+                {
+                    LogFiles.EnsureDirectory();
+                    File.AppendAllLines(logPath, lines);
+                }
+            }
+            catch
+            {
+                // 写盘失败（磁盘满 / 权限）不能把日志线程带崩，也不能影响游戏主循环。
+            }
 
             lines.Clear();
 
@@ -2154,7 +2175,15 @@ namespace Server.Envir
                 lines.Add(line);
             }
 
-            File.AppendAllLines(chatLogPath, lines);
+            try
+            {
+                if (lines.Count > 0)
+                    File.AppendAllLines(chatLogPath, lines);
+            }
+            catch
+            {
+                // 同上
+            }
 
             lines.Clear();
         }

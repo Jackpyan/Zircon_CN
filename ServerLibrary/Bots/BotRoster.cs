@@ -41,6 +41,18 @@ namespace Server.Bots
         /// 职位直接取 <c>GuildMemberInfo.Rank</c>（引擎里是字符串，如「会长」「成员」）。
         /// </summary>
         public string GuildText { get; init; } = "无";
+
+        /// <summary>
+        /// 组队显示文本（2026-11-25）：`队长 6人` / `护卫 6人` / `队员 6人`，没队伍就是「无」。
+        /// <para>
+        /// 人数是<b>队伍当前成员数</b>（含队长），不是目标编制 —— 掉线/离队后会实时变小。
+        /// 队内角色用简称（队长 / 护卫 / 队员），完整说明见单元格 title。
+        /// </para>
+        /// </summary>
+        public string TeamText { get; init; } = "无";
+
+        /// <summary>组队详细说明（鼠标悬停显示）：队伍人数 + 队长名 + 自己的角色。</summary>
+        public string TeamDetail { get; init; } = string.Empty;
         public string LastError { get; init; } = string.Empty;
         public bool Broken { get; init; }
 
@@ -803,6 +815,8 @@ namespace Server.Bots
                 BluePotions = holder.BluePotions,
                 OnlineFor = session.IsOnline ? FormatDuration(SEnvir.Now - session.OnlineSince) : string.Empty,
                 GuildText = BuildGuildText(session.Character),
+                TeamText = BuildTeamText(session.Brain, out string teamDetail),
+                TeamDetail = teamDetail,
                 LastError = session.LastError,
                 Broken = session.Phase == BotPhase.Broken,
                 IsOnline = session.IsOnline,
@@ -1041,6 +1055,60 @@ namespace Server.Bots
             }
 
             return string.IsNullOrWhiteSpace(rank) ? guildName : guildName + "/" + rank;
+        }
+
+        /// <summary>
+        /// 组队显示文本（2026-11-25）：`队长 6人` / `护卫 6人` / `队员 6人`；没队伍返回「无」。
+        /// <para>
+        /// <b>人数是队伍当前成员数</b>（含队长），不是编制目标 —— 队员掉线后会实时变小，
+        /// 运营看到「队长 3人」就知道队伍正在散。
+        /// </para>
+        /// <para>
+        /// 这里只读 <see cref="BotBrain.Team"/> / <see cref="BotTeam.Members"/> 的计数，
+        /// 不碰引擎对象，跨线程安全（快照本身就在游戏线程重建）。
+        /// </para>
+        /// </summary>
+        private static string BuildTeamText(BotBrain brain, out string detail)
+        {
+            detail = string.Empty;
+
+            BotTeam team = brain?.Team;
+
+            if (team == null) return "无";
+
+            int count = team.Members.Count;
+
+            string role;
+            string roleFull;
+
+            switch (brain.TeamRole)
+            {
+                case BotTeamRole.Leader:
+                    role = "队长";
+                    roleFull = "队长（决定全队去向）";
+                    break;
+                case BotTeamRole.Guard:
+                    role = "护卫";
+                    roleFull = "刺客护卫（只解围，不拉怪）";
+                    break;
+                case BotTeamRole.Healer:
+                    role = "队员";
+                    roleFull = "道士（治疗位）";
+                    break;
+                default:
+                    role = "队员";
+                    roleFull = "输出位";
+                    break;
+            }
+
+            string leaderName = team.Leader?.Player?.Name ?? "-";
+
+            detail = string.Format("队伍 T{0}｜{1} 人｜队长 {2}｜本人：{3}",
+                team.Number, count, leaderName, roleFull);
+
+            // 前缀 T{编号}（2026-11-25 用户要求）：列表里一眼看出哪几个假人是一队的 ——
+            // 只显示「队员 6人」时，6 个不同队伍的人看起来完全一样。
+            return string.Format("T{0}·{1} {2}人", team.Number, role, count);
         }
 
         private static string FormatDuration(TimeSpan span)

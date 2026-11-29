@@ -81,7 +81,9 @@ namespace Server.Bots
                 return false;
             }
 
-            return claim.Seq != seq;
+            // 队伍级认领（2026-11-25）：同队成员之间不算抢怪 ——
+            // 6 个人本来就该打同一批怪（集火），互相把对方的目标当「别人认领的」会让队伍散开。
+            return !BotTeam.SameTeam(claim.Seq, seq);
         }
 
         /// <summary>主动释放（目标死了 / 换目标时调，能省一次 TTL 等待）。</summary>

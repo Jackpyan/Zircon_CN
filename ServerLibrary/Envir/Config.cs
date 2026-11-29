@@ -526,6 +526,203 @@ namespace Server.Envir
         public static int BotGroupLevelGap { get; set; } = 5;
 
         /// <summary>
+        /// 假人和平攻击模式（2026-11-25）。
+        /// <para>
+        /// 打开后假人上线即把 <c>AttackMode</c> 强制设为 <c>Peace</c>：<b>不攻击任何玩家</b>
+        /// （含红名、含他人宠物/傀儡），也不主动 PK；群攻 AOE 同样被引擎的
+        /// <c>CanAttackTarget</c> 拦下，不会误伤队友或路人。打怪、治疗队友均不受影响
+        /// （<c>CanHelpTarget</c> 在 Peace 下对所有玩家返回 true）。
+        /// </para>
+        /// <para>
+        /// <b>暂定全和平</b>：后期若要「遇红名随机决定打不打」，把本开关关掉并另加红名判定，
+        /// 不要在 <c>BotBrain</c> 里硬写模式 —— 单一来源在 <c>BotSession.StepEnter</c>。
+        /// </para>
+        /// </summary>
+        public static bool BotAttackModePeace { get; set; } = true;
+
+        /// <summary>
+        /// 组队协同总开关（2026-11-25，P0）。
+        /// <para>
+        /// 打开后走新的<b>编队器</b>（<see cref="Server.Bots.BotSocial"/> 的 <c>BuildTeams</c>）：
+        /// 只在安全区按职业配比凑 6 人队（1 战 + 2 道 + 2 法 + 1 刺），缺员降 5 人，&lt;5 人不组。
+        /// 队员跟随队长移动，且<b>禁止自主跨图 / 传送 / 卖货</b>（回城补给仍允许，生存优先）。
+        /// </para>
+        /// <para>关掉即恢复原来的「随机两人一组」观感组队。</para>
+        /// </summary>
+        public static bool BotTeamEnabled { get; set; } = false;
+
+        /// <summary>满编队伍人数（默认 6：1 战 + 2 道 + 2 法 + 1 刺）。</summary>
+        public static int BotTeamSize { get; set; } = 6;
+
+        /// <summary>
+        /// **全局队伍数量上限**（默认 3，D-13 2026-11-27）。
+        /// <para>
+        /// 逻辑树 §1 一直写着这个上限，但代码里从来没实现 → 编队器每 45 秒最多组 2 队、
+        /// 没有总量限制 → 队伍一路累积。实测 16 支（96 人）全挤在失乐园：
+        /// 城里互相挡路 → 队员距离 >45 触发点名 → 队长反复 Idle→Travel，**谁也走不出去**。
+        /// </para>
+        /// <para>3 队 = 18 人，主城还能正常通行；调大要同步看 `BotTeamMapCapacity`。</para>
+        /// </summary>
+        public static int BotTeamCount { get; set; } = 3;
+
+        /// <summary>
+        /// 队伍最小可用人数（2026-11-25 用户定案：剩 5 人继续打，**剩 ≤4 人整队解散**）。
+        /// <para>配置值是「解散阈值」：成员数 &lt; 该值即解散（默认 5 → 剩 4 人解散）。</para>
+        /// </summary>
+        public static int BotTeamMinSize { get; set; } = 5;
+
+        /// <summary>
+        /// 集合判定半径（格，默认 40，2026-11-26 实测从 30 再放宽）：全员都在队长这个范围内才算集合完成。
+        /// <para>
+        /// 15 → 25 → 30 → 40 的演进：15 太挤、25/30 反复出现「最远 31 格差 1 格」卡死
+        /// （T1 现场：全员到齐但集合=0s 永远不完成，队长过图也不等）。
+        /// </para>
+        /// </summary>
+        public static int BotTeamAssembleRadius { get; set; } = 40;
+
+        /// <summary>
+        /// 集合超时（秒，默认 300，M1 2026-11-26）：到点还没齐 → **同图即出发**（不再要求走拢）。
+        /// <para>
+        /// 人齐时仍由 `AllMembersNear` 立即出发，本项只在「等不到」时降级 —— 不是「硬等 5 分钟」。
+        /// </para>
+        /// </summary>
+        public static int BotTeamAssembleTimeoutSeconds { get; set; } = 300;
+
+        /// <summary>
+        /// 过图后等待超时（秒，默认 180，M2）：队长换图后等全员到齐，超时就继续走。
+        /// <para>
+        /// 没有这个出口时，一个永远到不了的队员会让队长停在中间图无限等
+        /// （队员走传送直达终点图、队长却在中间图要求「全员同图」）。
+        /// </para>
+        /// </summary>
+        public static int BotTeamRegroupWaitTimeoutSeconds { get; set; } = 180;
+
+        /// <summary>
+        /// 战斗态经验线（格，默认 18，M4）：队员超出这个距离，队长停止推进（等其进线）。
+        /// <para>
+        /// 18 = `Config.MaxViewRange`，组队经验/掉落的共享上限；超过 18 格的队员拿不到经验。
+        /// </para>
+        /// </summary>
+        public static int BotTeamFightRadius { get; set; } = 18;
+
+        /// <summary>推进清空半径（格，默认 6，M6）：锚点这个范围内没怪才允许继续前进。</summary>
+        public static int BotTeamAdvanceClearRadius { get; set; } = 6;
+
+        /// <summary>推进单步距离（格，默认 12，M6）：每次最多前进这么多，再清一遍。</summary>
+        public static int BotTeamAdvanceStep { get; set; } = 12;
+
+        /// <summary>
+        /// 单次点名等待上限（秒，默认 120，D-3 2026-11-26 实测新增）。
+        /// <para>
+        /// 超过就记一次失败并继续走 —— 否则一个卡住的队员能把队长永久钉在原地
+        /// （实测：每 30 秒「带队 → 等掉队 → Idle → 再带队」，一步没走出去）。
+        /// </para>
+        /// </summary>
+        public static int BotTeamMarchWaitTimeoutSeconds { get; set; } = 120;
+
+        /// <summary>队员死亡后等道士复活的时长（秒，默认 20，M7；0 = 立即退队）。</summary>
+        public static int BotTeamWaitResurrectSeconds { get; set; } = 20;
+
+        /// <summary>全队撤退血量阈值（%，默认 30，M8）：存活成员 ≥3 人低于此值 → 整队后撤。</summary>
+        public static int BotTeamRetreatHpPercent { get; set; } = 30;
+
+        /// <summary>
+        /// 过图后等待半径（格，默认 15，2026-11-26 用户定案）。
+        /// <para>
+        /// **与 <see cref="BotTeamAssembleRadius"/>（40）分开**：集合在城里可以宽松（人多、安全区大），
+        /// 但「过图后等齐」必须真的挨在一起 —— 复用 40 时，队员只要跟到入口 40 格内就算齐，
+        /// 队长继续走、一个人冲进 2 层被 18 只怪围死（现场 T1 17:39）。
+        /// </para>
+        /// </summary>
+        public static int BotTeamRegroupRadius { get; set; } = 15;
+
+        /// <summary>
+        /// 行进点名半径（格，默认 45，2026-11-26 实测从 35 再放宽）。
+        /// <para>
+        /// **必须大于 <see cref="BotTeamAssembleRadius"/>**：20 → 35 → 45。
+        /// 35 时实测队员卡在 36 格边缘反复触发点名，队长每 15 秒「启动 Travel → 1 秒被打断」。
+        /// </para>
+        /// </summary>
+        public static int BotTeamMarchRadius { get; set; } = 45;
+
+        /// <summary>
+        /// 无进展摘人时间（分钟，默认 10）：某队员与队长的距离在这个时间内一次都没有缩短 → 判卡死、摘出队伍。
+        /// <para>替代时间超时：不催人，只止损（用户 2026-11-25 定案「不设超时」）。</para>
+        /// </summary>
+        public static int BotTeamNoProgressMinutes { get; set; } = 10;
+
+        /// <summary>
+        /// 【已废弃，M13 2026-11-26】安全图例外已取消（用户定案「每次过图都要等齐，没有例外」）。
+        /// 保留属性只为兼容老 ini 的显式键，逻辑里不再读取。
+        /// </summary>
+        [Obsolete("安全图例外已取消，逻辑不再读取；保留仅为兼容老 ini。")]
+        public static int BotTeamSafeMapLevelGap { get; set; } = 5;
+
+        /// <summary>
+        /// 死亡后不进队冷却（分钟，默认 5，2026-11-25 v2 用户定案）。
+        /// <para>复活 2 秒 + 回城 + 补给大约就是这个时间；冷却期内不进队，避免「刚复活就被拉进集合」。</para>
+        /// </summary>
+        public static int BotTeamDeathCooldownMinutes { get; set; } = 5;
+
+        /// <summary>
+        /// 战士开火兜底（秒，默认 3）：战士锁定目标后超过这个时间还没出手 → 远程自动开火。
+        /// <para>防「战士被怪围住打不到目标，远程干看着全队团灭」（用户 2026-11-25 定案）。</para>
+        /// </summary>
+        public static int BotTeamEngageTimeoutSeconds { get; set; } = 3;
+
+        /// <summary>
+        /// 群攻触发怪数（默认 3）：**战士周围**这个范围内 ≥N 只怪 → 远程改用群攻。
+        /// <para>判据看战士周围（怪都围着战士），不是看远程目标周围（用户 2026-11-25 定案）。</para>
+        /// </summary>
+        public static int BotTeamGroupAttackCount { get; set; } = 3;
+
+        /// <summary>跟随距离（格）：与队长超过这个距离才开始靠拢。</summary>
+        public static int BotTeamFollowDistance { get; set; } = 8;
+
+        /// <summary>掉队距离（格）：超过这个距离立刻放弃当前动作、全速归队。</summary>
+        public static int BotTeamRegroupDistance { get; set; } = 15;
+
+        /// <summary>队内最大等级差（默认 8；比旧 <see cref="BotGroupLevelGap"/> 宽，便于凑齐职业）。</summary>
+        public static int BotTeamMaxLevelGap { get; set; } = 8;
+
+        /// <summary>
+        /// 允许组队的地图索引（逗号分隔）。<b>留空 = 不限图</b>。
+        /// 灰度时只填密集图（石刻墓穴 2 层等），确认有效后再扩。
+        /// <para>
+        /// 语义（2026-11-25 二次修正）：这是队伍的<b>目标图</b> —— 队长不在该图就一直带队过去；
+        /// 组队本身不受它限制（安全区即可组）。
+        /// </para>
+        /// </summary>
+        public static string BotTeamMaps { get; set; } = string.Empty;
+
+        /// <summary>
+        /// 队伍图的地图容量（2026-11-25 实测修正）。
+        /// <para>
+        /// 一队 6 人，按人头算 3 队就把 <see cref="BotMapCapacity"/>（默认 18）撑爆 ——
+        /// 生产实测 7 队被带队拉进石刻墓穴 2 层，容量 18 被撑到 36/18，
+        /// 队长选不出刷怪点，**原地卡了 20 分钟**。
+        /// </para>
+        /// <para>
+        /// 现在有两层保护：① 队伍在 <see cref="CountBotsOnMap"/> 里只算 1 个名额；
+        /// ② 队伍成员在目标图用这个容量（默认 45，2026-11-27 从 30 提高：实测失乐园挤 24~27 人时
+        /// `同图满员 24/18` 会把 A\* 起点判成走不通，队伍卡在主城出不去）。
+        /// </para>
+        /// </summary>
+        public static int BotTeamMapCapacity { get; set; } = 45;
+
+        /// <summary>刺客护卫（P3）：远程队友被近身时由刺客接手清怪，法师不必自己脱离。</summary>
+        public static bool BotTeamGuard { get; set; } = false;
+
+        /// <summary>刺客接单半径（格）：以被袭击的远程队友为中心，超出不追。</summary>
+        public static int BotTeamGuardRadius { get; set; } = 10;
+
+        /// <summary>刺客掉队回位距离（格）：与队伍超过这个距离立刻放弃目标归队。</summary>
+        public static int BotTeamGuardReturnDistance { get; set; } = 12;
+
+        /// <summary>刺客单个护卫目标的处理超时（秒），超时回游走位。</summary>
+        public static int BotTeamGuardTimeoutSeconds { get; set; } = 15;
+
+        /// <summary>
         /// 榜首降速（P4-4）：假人连续占住排行榜前几名就暂停练级，把位置让给真人。
         /// <para>
         /// 这是「不设等级封顶」的配套措施 —— 封顶会让等级停成一条直线，比占榜还假；
@@ -581,6 +778,55 @@ namespace Server.Envir
         /// <summary>红药低于这个瓶数就回城补给（0 = 不自动补给）。</summary>
         public static int BotRestockPotionLow { get; set; } = 5;
         /// <summary>每次补给买多少瓶红药。</summary>
+        /// <summary>
+        /// 是否优先买**零负重**药（生命丸 / 魔法丸 系列，2026-11-27 用户定案）。
+        /// <para>
+        /// 药店实测（tools/itemq shops）：生命丸 I~IV、魔法丸 I~IV 都是 Weight=0、堆叠 750，
+        /// 一格装 750 瓶，完全不受负重限制；金创药/魔法药 IV、V 档每瓶重 3。
+        /// 代价是单价贵 2~3 倍（生命丸 IV 3500 / 金创药 V 2500，但恢复量 170 vs 250）。
+        /// </para>
+        /// </summary>
+        public static bool BotRestockPreferZeroWeight { get; set; } = true;
+
+        /// <summary>
+        /// 零负重模式下每种药的目标数量（默认 750 = 堆叠上限，2026-11-27 用户定案）。
+        /// <para>750 瓶生命丸(IV) ≈ 263 万金币，红+蓝合计 ≈ 578 万，在 1000 万援助金币以内。</para>
+        /// </summary>
+        public static int BotRestockPotionTargetCount { get; set; } = 750;
+
+        /// <summary>战士红药目标（2026-11-27：按职业分开，且受负重动态封顶）。</summary>
+        public static int BotRestockRedWarrior { get; set; } = 75;
+
+        /// <summary>
+        /// 战士蓝药目标（P24，2026-11-28 用户要求）。
+        /// <para>
+        /// 战士 24 级起有耗蓝技能（<see cref="Server.Bots.BotItemRules.WarriorManaPotionLevel"/>），
+        /// 但补给分支原来写死 `blueCfg = 0`，一个蓝药都不买 → 技能放不出来。
+        /// </para>
+        /// </summary>
+        public static int BotRestockBlueWarrior { get; set; } = 20;
+
+        /// <summary>刺客红药目标。</summary>
+        public static int BotRestockRedAssassin { get; set; } = 60;
+
+        /// <summary>刺客蓝药目标（P24，2026-11-28 用户要求）：刺客技能同样耗蓝。</summary>
+        public static int BotRestockBlueAssassin { get; set; } = 20;
+
+        /// <summary>法师红药目标（血少，主要靠盾和风筝）。</summary>
+        public static int BotRestockRedWizard { get; set; } = 10;
+
+        /// <summary>法师蓝药目标（耗蓝大头）。</summary>
+        public static int BotRestockBlueWizard { get; set; } = 40;
+
+        /// <summary>道士红药目标（有治疗术，红药需求低）。</summary>
+        public static int BotRestockRedTaoist { get; set; } = 20;
+
+        /// <summary>道士蓝药目标（治疗 + 施毒）。</summary>
+        public static int BotRestockBlueTaoist { get; set; } = 40;
+
+        /// <summary>
+        /// 旧的红药目标（2026-11-27 起不再用于计算，仅兼容老 ini；新逻辑见 BotRestockRed*）。
+        /// </summary>
         public static int BotRestockBuyRed { get; set; } = 20;
         /// <summary>每次补给买多少瓶蓝药（法师/道士用，战士用不上会剩下）。</summary>
         public static int BotRestockBuyBlue { get; set; } = 10;

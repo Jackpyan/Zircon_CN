@@ -1,4 +1,4 @@
-using Library;
+﻿using Library;
 using Library.SystemModels;
 using Server.DBModels;
 using Server.Envir;
@@ -610,11 +610,18 @@ namespace Server.Bots
         /// 钱瞬间花光还只买到 4 瓶 —— D3 第一次实测就是这么翻的。
         /// </para>
         /// </summary>
-        public static NPCGood FindPotionGood(PlayerObject player, Stat restoreStat, int budget, int maxRestore)
+        public static NPCGood FindPotionGood(PlayerObject player, Stat restoreStat, int budget, int maxRestore,
+            bool preferZeroWeight = false)
         {
             if (player?.NPCPage?.Goods == null) return null;
 
             NPCGood best = null;
+
+            // preferZeroWeight（优先零负重，2026-11-27 用户定案）：
+            // 药店里的「生命丸 / 魔法丸」系列 **Weight = 0**，堆叠 750，一格就能装 750 瓶，
+            // 完全不受背包负重限制（金创药/魔法药 IV、V 档每瓶重 3）。
+            // 代价是单价贵 2~3 倍，但假人已有 1000 万援助金币，这点差价无所谓。
+            NPCGood bestZeroWeight = null;
 
             foreach (NPCGood good in player.NPCPage.Goods)
             {
@@ -640,7 +647,21 @@ namespace Server.Bots
                 {
                     best = good;
                 }
+
+                if (preferZeroWeight && good.Item.Weight == 0)
+                {
+                    if (bestZeroWeight == null ||
+                        good.Item.Stats[restoreStat] > bestZeroWeight.Item.Stats[restoreStat] ||
+                        (good.Item.Stats[restoreStat] == bestZeroWeight.Item.Stats[restoreStat]
+                         && good.Cost < bestZeroWeight.Cost))
+                    {
+                        bestZeroWeight = good;
+                    }
+                }
             }
+
+            // 零负重优先：有就买零负重的；药店没卖（如太阳水/人参）才退回普通药。
+            if (preferZeroWeight && bestZeroWeight != null) return bestZeroWeight;
 
             return best;
         }
@@ -694,7 +715,12 @@ namespace Server.Bots
         /// 有动画、扣蓝、零伤害），所以补给必须能买到。
         /// </para>
         /// </summary>
-        public static NPCGood FindAmmoGood(PlayerObject player, ItemType itemType, long budget)
+        /// <param name="poisonGreen">
+        /// 毒药粉专用（2026-11-25）：true = 只要绿毒粉（<c>Shape == 0</c>），
+        /// false = 只要红毒粉（<c>Shape != 0</c>），null = 不区分（护身符 / 旧调用）。
+        /// 引擎 <c>UsePoison</c> 按粉的 Shape 决定放哪种毒，所以两种粉都得能买到。
+        /// </param>
+        public static NPCGood FindAmmoGood(PlayerObject player, ItemType itemType, long budget, bool? poisonGreen = null)
         {
             if (player?.NPCPage?.Goods == null) return null;
 
@@ -704,6 +730,11 @@ namespace Server.Bots
             {
                 if (good?.Item == null) continue;
                 if (good.Item.ItemType != itemType) continue;
+
+                // 毒粉按颜色筛（只有 ItemType.Poison 有意义）。
+                if (poisonGreen.HasValue && itemType == ItemType.Poison
+                    && (good.Item.Shape == 0) != poisonGreen.Value)
+                    continue;
 
                 if (good.Cost > budget) continue;
 
@@ -770,6 +801,80 @@ namespace Server.Bots
 
                 // 合并被拒（标记不同：买来的是 Locked、旧的是别的来源）→ 退一步直接换上去。
                 if (merge && MoveToSlot(player, i, slot, false) > before) return true;
+            }
+
+            return false;
+        }
+
+        /// <summary>
+        /// 背包（含装备槽）里某种颜色的毒药粉总数（2026-11-25）。
+        /// <para>绿毒 = <c>Info.Shape == 0</c>，红毒 = <c>Shape != 0</c> —— 引擎 <c>UsePoison</c>
+        /// 就是按这个 Shape 决定放哪种毒的，不是随机。</para>
+        /// </summary>
+        public static int CountPoisonDust(PlayerObject player, bool green)
+        {
+            if (player == null) return 0;
+
+            int total = 0;
+
+            if (player.Inventory != null)
+            {
+                foreach (UserItem item in player.Inventory)
+                {
+                    if (item?.Info == null || item.Info.ItemType != ItemType.Poison) continue;
+                    if ((item.Info.Shape == 0) != green) continue;
+
+                    total += (int)item.Count;
+                }
+            }
+
+            UserItem equipped = player.Equipment?[(int)EquipmentSlot.Poison];
+
+            if (equipped?.Info != null && equipped.Info.ItemType == ItemType.Poison
+                && (equipped.Info.Shape == 0) == green)
+                total += (int)equipped.Count;
+
+            return total;
+        }
+
+        /// <summary>
+        /// 把指定颜色的毒药粉换到装备槽（2026-11-25）。
+        /// <para>
+        /// <b>为什么必须换</b>：<c>UsePoison</c> 读的是 <c>Equipment[Poison]</c> 那一件物品的 Shape，
+        /// 一次只能装备一种粉。要「绿毒红毒都上」就必须在两种粉之间切换 ——
+        /// 用户 2026-11-25 现场看到「只有绿毒没红毒」就是这个原因。
+        /// </para>
+        /// <para>走真人同一条 <see cref="PlayerObject.ItemMove"/>（背包 ↔ 装备槽会交换），不做特权。</para>
+        /// </summary>
+        /// <returns>true = 本帧已经发出换粉请求（调用方本帧不要再施毒，下一帧再放）。</returns>
+        public static bool TrySwapPoisonDust(PlayerObject player, bool green)
+        {
+            if (player?.Inventory == null) return false;
+
+            UserItem equipped = player.Equipment?[(int)EquipmentSlot.Poison];
+
+            // 已经是目标颜色，不用换。
+            if (equipped?.Info != null && equipped.Info.ItemType == ItemType.Poison
+                && (equipped.Info.Shape == 0) == green)
+                return false;
+
+            for (int i = 0; i < player.Inventory.Length; i++)
+            {
+                UserItem item = player.Inventory[i];
+
+                if (item?.Info == null || item.Info.ItemType != ItemType.Poison) continue;
+                if ((item.Info.Shape == 0) != green) continue;
+
+                player.ItemMove(new C.ItemMove
+                {
+                    FromGrid = GridType.Inventory,
+                    FromSlot = i,
+                    ToGrid = GridType.Equipment,
+                    ToSlot = (int)EquipmentSlot.Poison,
+                    MergeItem = false,
+                });
+
+                return true;
             }
 
             return false;

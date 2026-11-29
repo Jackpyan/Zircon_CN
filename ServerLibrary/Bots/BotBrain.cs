@@ -51,7 +51,7 @@ namespace Server.Bots
     /// 3. **不做特权**：走 <c>Move</c> / <c>Attack</c> / <c>PickUp</c>，与真人共用同一套校验。
     /// </para>
     /// </summary>
-    public sealed class BotBrain
+    public sealed partial class BotBrain
     {
         private const int ActionIntervalMs = 250;
         private const int HuntRadius = 12;
@@ -196,7 +196,23 @@ namespace Server.Bots
         private const int SupplyFullLevel = 5;
 
         /// <summary>同一张图上最多同时有几个假人在练级，超了就分流（后台可调）。</summary>
-        private int MapCapacity => Math.Max(1, Options.MapCapacity);
+        private int MapCapacity
+        {
+            get
+            {
+                int baseCapacity = Math.Max(1, Options.MapCapacity);
+
+                // 队伍成员一律用队伍容量（2026-11-25 二次修正）：原来只在目标图生效，
+                // 结果队伍路过 155（石刻墓穴1层）时仍按 18 算，日志里全是「同图满员 26/18」
+                // 把路过的队伍卡在 1 层选点，永远到不了 2 层。
+                BotTeam team = Team;
+
+                if (Config.BotTeamEnabled && team != null)
+                    return Math.Max(baseCapacity, Math.Max(1, Config.BotTeamMapCapacity));
+
+                return baseCapacity;
+            }
+        }
         /// <summary>本图连续几次找不到怪才考虑跨图（避免刷怪间隙就乱跑）。</summary>
         private const int EmptyHuntsBeforeTravel = 3;
 
@@ -223,6 +239,193 @@ namespace Server.Bots
         private readonly PlayerObject _player;
 
         public BotProfile Profile { get; }
+
+        /// <summary>
+        /// 所属队伍（组队协同，2026-11-25）。<b>null = 单刷</b>。
+        /// <para>
+        /// 只在 <see cref="BotSocial"/> 的编队器里挂上，队伍解散时清空。
+        /// 队员与队长的分工由 <see cref="TeamRole"/> 决定；<c>Leader</c> 位才允许自主决策去向。
+        /// </para>
+        /// </summary>
+        public BotTeam Team { get; set; }
+
+        /// <summary>队内角色（默认 Dps，编队器会按职业重设）。</summary>
+        public BotTeamRole TeamRole { get; set; } = BotTeamRole.Dps;
+
+        /// <summary>是否是「队员」（在队里且不是队长）。队员禁止自主跨图 / 传送 / 卖货。</summary>
+        public bool IsTeamFollower => Team != null && TeamRole != BotTeamRole.Leader;
+
+        /// <summary>只读的玩家对象（队伍协同、护卫判定需要坐标与血量）。</summary>
+        public PlayerObject Player => _player;
+
+        /// <summary>
+        /// 最后一次死亡时间（2026-11-25 v2）：死亡后 5 分钟内不再参与编队。
+        /// <para>
+        /// 复活 + 回城 + 补给需要时间，刚死就拉进队会让队伍在集合阶段干等；
+        /// 冷却期内安心单刷/补给，到点自动回自由池。
+        /// </para>
+        /// </summary>
+        public DateTime LastDeathTime { get; set; }
+
+        #region 组队协同状态（P0 / P3）
+
+        /// <summary>刺客护卫当前目标（P3）。null = 没有接单。</summary>
+        private MonsterObject _guardTarget;
+
+        /// <summary>接单时刻（超时回位用）。</summary>
+        private DateTime _guardSince;
+
+        /// <summary>护卫判定的节流时间（300ms 一次，别每帧扫全图）。</summary>
+        private DateTime _nextGuardCheck;
+
+        /// <summary>跟随日志节流：同一条「掉队归队」30 秒内只打一次，避免刷屏。</summary>
+        private DateTime _nextFollowLog;
+
+        /// <summary>队长带队的重试节流（15 秒一次，别每帧重算跨图路径）。</summary>
+        private DateTime _nextLeadTravelTime;
+
+        /// <summary>法师魔法盾检查节流（2 秒一次）。</summary>
+        private DateTime _nextShieldCheck;
+
+        /// <summary>召唤失败计数（2026-11-25）：连续 3 次「召了但宠物没出现」就停 5 分钟。</summary>
+        private int _summonFailCount;
+
+        /// <summary>召唤暂停到期时间。</summary>
+        private DateTime _summonBlockUntil;
+
+        /// <summary>上一次召唤尝试时的宠物数量（用来判断召唤到底成没成）。</summary>
+        private int _summonPetsAtLastTry = -1;
+
+        /// <summary>队伍最后一次看到目标的时间（队长换点判据）。</summary>
+        private DateTime _lastTeamTargetTime = SEnvir.Now;
+
+        /// <summary>队员与队长不同图的起始时间（超过 5 分钟放弃跟随）。</summary>
+        private DateTime _teamAwaySince = DateTime.MinValue;
+
+        /// <summary>队员「20 秒没移动」诊断的采样位置与时间（2026-11-26 C 项）。</summary>
+        private Point _followStuckPos;
+        private DateTime _followStuckCheckAt;
+
+        /// <summary>队长 Travel 被打断的诊断日志节流（30 秒一次）。</summary>
+        private DateTime _nextTravelBreakLog;
+
+        /// <summary>
+        /// 队员跟随流程「最后走到的分支」（2026-11-26 A 项，纯诊断）。
+        /// <para>
+        /// 现场只能看到「AutoPath=False 不动」，看不到卡在哪条分支。每个 return 前写一句，
+        /// 诊断日志输出它 —— 一眼定位是「节流 / 烧卷 / 多跳 / 回城 / 启动」中的哪一条。
+        /// </para>
+        /// </summary>
+        private string _followBranchNote = "-";
+
+        /// <summary>队长追怪连续走不动次数（M15：3 次就放弃该目标）。</summary>
+        private int _teamChaseBlocked;
+
+        /// <summary>队长追怪的目标（换了目标就清零 <see cref="_teamChaseBlocked"/>）。</summary>
+        private MonsterObject _teamChaseTarget;
+
+        /// <summary>分段推进锚点（M6.2）：清空这个点周围才继续前进。</summary>
+        private Point _advanceAnchor;
+
+        /// <summary>中间层清怪窗口的结束时间（2026-11-27：每走 12 格停 3 秒清怪）。</summary>
+        private DateTime _nextMidAdvance;
+
+        /// <summary>队员「A* 直达」失败后的重试节流（P4-1：避免每帧 3 次 A* 空转）。</summary>
+        private DateTime _nextTeamDirectTravelTry;
+
+        /// <summary>
+        /// 是否「修理所有装备」（2026-11-27 用户定案）。
+        /// <para>
+        /// 组队集合阶段的 `Repairing` 步骤置 true：**所有耐久未满的装备都修**（阈值 100%），
+        /// 而不是单刷那种「只剩 15% 才修」。行军途中就不会再因为「某件掉到 40%」而中断。
+        /// </para>
+        /// </summary>
+        private bool _repairAllEquipment;
+
+        /// <summary>归队 A\* 启动失败后的重试节流（P8：避免每帧重算 A\*）。</summary>
+        private DateTime _nextFollowPathTry;
+
+        /// <summary>
+        /// 归队贪心连续 Blocked 次数（P28，2026-11-28）。
+        /// 累计到 3 次就强制升级 A*（绕墙），不再等距离超过 20 格。
+        /// </summary>
+        private int _followBlockedCount;
+
+        /// <summary>交易/补给被打断的冷却（P35，2026-11-29）：30 秒内不再打断，给事务完整窗口。</summary>
+        private DateTime _tradeInterruptCooldown;
+
+        /// <summary>0 耐久装备告警节流（方案 D，2026-11-29）：10 分钟最多一条。</summary>
+        private DateTime _nextBrokenEquipWarn;
+
+        /// <summary>周期性换装检查（方案 B，2026-11-29）：每 5 分钟跑一次。</summary>
+        private DateTime _nextEquipCheckTime;
+
+        /// <summary>「等队员未到齐」诊断日志节流（P42①，2026-11-29）：30 秒一条。</summary>
+        private DateTime _nextArriveWaitLog;
+
+        /// <summary>中间层推进看门狗：上次「推进满一段」的时间（P45，2026-11-29）。</summary>
+        private DateTime _advanceAnchorTime;
+
+        /// <summary>刷怪点选点冷却（P46④，2026-11-29）：空点换点后 3 秒内不再选，防狂换。</summary>
+        private DateTime _nextHuntPickAllowed;
+
+        /// <summary>
+        /// 上一次「走不到超时」的刷怪点（P47，2026-11-29）。
+        /// <para>
+        /// 单点精确拉黑挡不住往返：怪物会小幅移动，`IsBadHuntPoint` 按精确坐标判，
+        /// 同一只怪换个格子就绕过了。这里用「区域」判据 —— 60 秒内不选距它 15 格内的点。
+        /// </para>
+        /// </summary>
+        private Point _lastFailedHuntPoint;
+
+        /// <summary>最近一次「落定」的刷怪点（P57，2026-11-29）：超时时 `_huntPoint` 可能已被别处清空，
+        /// 用它兜底拉黑，否则同一个走不到的点会被反复选回来。</summary>
+        private Point _lastHuntPoint;
+
+        private DateTime _lastFailedHuntAt;
+
+        /// <summary>等齐超时后的宽限窗口（P5-2：这段时间内即使不齐也直接放行，避免抖动）。</summary>
+        private DateTime _nextArriveWaitAllowed;
+
+        /// <summary>本次要去的安全点缓存（D-17：避免每帧换点导致原地打转）。</summary>
+        private Point _townPointCache;
+        private int _townPointMapIndex = -1;
+        private DateTime _townPointAt;
+
+        /// <summary>安全点卡住检测（P2 2026-11-27）：位置 20 秒没变就换下一个点。</summary>
+        private Point _townPointLastPos;
+        private Point _townPointBlocked;
+        private DateTime _townPointStallAt;
+
+        /// <summary>连续「锚点周围无怪」的次数（M6.2：3 次就在图内换点）。</summary>
+        private int _advanceEmptyAnchors;
+
+        /// <summary>推进时走不动的次数（M6.2：3 次就换点）。</summary>
+        private int _advanceBlocked;
+
+        /// <summary>队员等道士复活的截止时间（M7；default = 不在等）。</summary>
+        private DateTime _pendingReviveUntil;
+
+        /// <summary>点名等待超时后的宽限期（D-3）：这段时间内即使掉队也不停，先走。</summary>
+        private DateTime _nextMarchWaitAllowed;
+
+        /// <summary>是否正在等道士复活（M7）。</summary>
+        public bool PendingRevive => _pendingReviveUntil != default && SEnvir.Now < _pendingReviveUntil;
+
+
+        /// <summary>「等战士出手」计数节流（10 秒一次，避免每帧 +1 虚高）。</summary>
+        private DateTime _nextEngageWaitLog;
+
+        /// <summary>「3 秒兜底」计数节流。</summary>
+        private DateTime _nextEngageFallbackLog;
+
+        /// <summary>队员跟随跨图的节流（20 秒一次）。</summary>
+        private DateTime _nextTeamTravelTime;
+
+        /// <summary>队员集合阶段烧回城卷的冷却（60 秒一张，别把卷烧光）。</summary>
+        private DateTime _nextTeamScrollTime;
+
+        #endregion
 
         public BotState State { get; private set; } = BotState.Idle;
         private string _lastDetail = "刚上线";
@@ -538,6 +741,9 @@ namespace Server.Bots
         /// <summary>城镇内走向安全区的节流（2026-11-20，避免每帧跑寻路）。</summary>
         private DateTime _nextSafeWalkTime;
 
+        /// <summary>连续走不进安全区的次数（2026-11-26 诊断用，连续 20 次打一条日志）。</summary>
+        private int _safeWalkFailCount;
+
         /// <summary>
         /// 接续回 Travel 后的宽限（2026-11-20）。
         /// 刚恢复赶路时 AutoPath 还没起步，若不宽限，威胁检测会立刻把状态切回 Fight，
@@ -749,6 +955,16 @@ namespace Server.Bots
         /// </para>
         /// </summary>
         private MapInfo _travelVia;
+
+        /// <summary>
+        /// 多跳传送队列（2026-11-26 用户要求）：存中转城的 <c>MapInfo.Index</c>，按顺序消费。
+        /// <para>
+        /// 与 <see cref="_travelVia"/>（单个中转，老逻辑）并存，本列表优先。
+        /// 六合石只能连主城，最远实测 3 跳（潘夜岛→潘夜村→比奇城→失乐园），
+        /// 最大跳数由调用方（<see cref="BotTeleportGraph.FindRoute"/> 的 maxHops）控制。
+        /// </para>
+        /// </summary>
+        private readonly List<int> _travelHops = new List<int>();
 
         /// <summary>
         /// 上一次「因为跨图而离开」的地图 + 时间，用来挡住 A→B→A 的来回折返。
@@ -1245,12 +1461,89 @@ namespace Server.Bots
 
                 if (_player.Dead)
                 {
+                    // 队伍处理：
+                    //   队长死亡 → **整队解散**（P1：没有战士抗怪，残队必被围死）
+                    //   队员死亡 → 队里有合格道士则**原地等复活 20 秒**（M7），否则立即退队
+                    BotTeam deadTeam = Team;
+
+                    if (deadTeam != null)
+                    {
+                        if (TeamRole == BotTeamRole.Leader)
+                        {
+                            deadTeam.Disband("队长死亡");
+                        }
+                        else
+                        {
+                            // M7（2026-11-26）：首次死亡时判断「值不值得等复活」。
+                            if (_pendingReviveUntil == default
+                                && Config.BotTeamWaitResurrectSeconds > 0
+                                && deadTeam.CanWaitForRevive(this))
+                            {
+                                _pendingReviveUntil = SEnvir.Now.AddSeconds(Config.BotTeamWaitResurrectSeconds);
+
+                                BotLog.Info(Profile.Seq, string.Format(
+                                    "队员死亡：队里有道士，原地等复活（{0} 秒）", Config.BotTeamWaitResurrectSeconds));
+                            }
+
+                            if (_pendingReviveUntil != default && SEnvir.Now < _pendingReviveUntil)
+                            {
+                                // 等复活期间不退队（尸体仍算队员，队长那边会停下来等）。
+                                LastDeathTime = SEnvir.Now;
+
+                                ProcessDead();
+                                return;
+                            }
+
+                            // 复活失败 / 超时 / 没有合格道士 → 退队。
+                            bool waited = _pendingReviveUntil != default;
+
+                            _pendingReviveUntil = default;
+
+                            deadTeam.Detach(this);
+
+                            BotLog.Info(Profile.Seq, string.Format("队员死亡，退出 T{0}（{1} 分钟内不进队）{2}",
+                                deadTeam.Number, Math.Max(1, Config.BotTeamDeathCooldownMinutes),
+                                waited ? "（等复活超时）" : ""));
+                        }
+                    }
+
+                    LastDeathTime = SEnvir.Now;
+
                     ProcessDead();
                     return;
                 }
 
+                // 复活成功：清掉等待标记（M7）。
+                if (_pendingReviveUntil != default)
+                    _pendingReviveUntil = default;
+
                 // 返回 true 表示本帧已经切到别的状态（例如药没了要回城），后面不用再处理旧状态。
                 if (ProcessSurvival()) return;
+
+                // P55（2026-11-29 实测）：**补充弹药（护身符 / 毒药）放到状态机之前**。
+                //
+                // 现场 青衫客（BOT#12，38 级道士，T1 队员）：装备槽**没有 Amulet**，
+                // 背包里躺着 **9005 张护身符**，结果攻击技能全部放不出（有动画、扣蓝、零伤害），
+                // 只有「补毒」能用（毒粉槽有货）。
+                //
+                // 根因：补弹药逻辑原来写在 `ProcessFight` 里，而队员的 Process 流程是
+                //   ProcessSurvival → ProcessTeamLead → ProcessTeamFollow → **ProcessTeamCombat（return true）**
+                // → `switch(State)` 根本不执行 → `ProcessFight` 永远跑不到。
+                // 单刷/队长走 ProcessFight 所以没事，**只有组队里的道士会断弹**。
+                TryRefillAmmo();
+
+                // 方案 B（2026-11-29）：**周期性换装检查**。
+                // 原来只有「捡到东西」才换装 —— 不捡东西（背包满/没掉落）就永远不换，
+                // 装备耐久归零后也一直戴着。每 5 分钟查一次，避开战斗中（换装会打断出手）。
+                if (SEnvir.Now >= _nextEquipCheckTime
+                    && State != BotState.Fight
+                    && State != BotState.Dead
+                    && State != BotState.Teleport)
+                {
+                    _nextEquipCheckTime = SEnvir.Now.AddMinutes(5);
+
+                    TryEquipBetter();
+                }
 
                 // 榜首降速（P4-4）：占了排行榜前几名的假人先歇着，把位置让给真人。
                 if (ProcessTopSlowdown()) return;
@@ -1266,6 +1559,76 @@ namespace Server.Bots
 
                 // 红名 PK（P3-4）：偶尔掺一脚；真动手了本帧就不再走状态机。
                 if (TryPk()) return;
+
+                // 组队分支（2026-11-25，用户要求「组队走独立分支」）：
+                // 队伍成员的过图 / 拉怪 / 站位 / 辅助 / 保护全部走这里，不再复用单刷状态机。
+                // 单刷（Team == null）完全不受影响，仍走下面的 switch。
+                if (Config.BotTeamEnabled && Team != null)
+                {
+                    if (ProcessTeamLead()) return;    // 队长带队过图
+                    if (ProcessTeamFollow()) return;  // 队员归队 / 跟图
+                    if (ProcessTeamCombat()) return;  // 组队战斗分支（按角色分派，含刺客护卫）
+                }
+
+                // P33（2026-11-28 实测）：**交易/补给途中在非安全区被打，必须先还手**。
+                // 现场 73 分钟 39 次死亡里 **12 次是 `Trade→Dead`**（石刻墓穴1层/潘夜石窟1层/
+                // 绝望山谷1-2层）—— `ProcessTrade` / `ProcessRestock` 只管找 NPC 和买药，
+                // 完全不处理战斗，站在洞里被怪打死。
+                // 判据：状态是 Trade/Restock + 不在安全区 + 8 格内有可打的怪。
+                // P35（2026-11-29 整夜实测）：**闸门要加冷却，否则一路都有怪、一路被打断**。
+                // 现场 9.7 小时 `交易/补给途中被攻击` **24296 次（2500/h，每 1.4 秒一次）**，
+                // 而 `修了` 反而从 586~1046/h 掉到 356/h —— 假人反复「进 Trade → 被打断 →
+                // 打怪 → 再进 Trade」，事务永远办不完。
+                // 修法：① 打断一次后 30 秒内不再打断（给事务一个完整窗口）；
+                //       ② 判据从 8 格收紧到 4 格（只处理真正贴脸的怪）；
+                //       ③ 2 分钟内被打断 3 次 → 判定「这趟办不成」，收尾并给 30 秒冷却。
+                if ((State == BotState.Trade || State == BotState.Restock)
+                    && SEnvir.Now >= _tradeInterruptCooldown
+                    && _player.CurrentMap?.Info != null
+                    && !BotPerception.InSafeZone(_player))
+                {
+                    MonsterObject tradeThreat = BotPerception.FindHuntTarget(
+                        _player, 4, Options.RespectRealPlayerTags, Options.SkipBoss, Profile.Seq);
+
+                    if (tradeThreat != null)
+                    {
+                        _tradeInterruptCooldown = SEnvir.Now.AddSeconds(30);
+
+                        if (_tradeInterruptSince == default
+                            || (SEnvir.Now - _tradeInterruptSince).TotalSeconds > 120)
+                        {
+                            _tradeInterruptSince = SEnvir.Now;
+                            _tradeInterruptCount = 0;
+                        }
+
+                        _tradeInterruptCount++;
+
+                        if (_tradeInterruptCount >= 3)
+                        {
+                            _tradeInterruptCount = 0;
+                            _tradeInterruptSince = default;
+
+                            BotLog.Warn(Profile.Seq, "交易/补给反复被打断（2 分钟内 3 次），先收尾脱身");
+
+                            if (State == BotState.Trade)
+                                FinishTrade("被围反复打断，先脱身", false);
+
+                            _sellCooldown = SEnvir.Now.AddSeconds(30);
+                            _repairCooldown = SEnvir.Now.AddSeconds(30);
+
+                            EnterState(BotState.Idle, "交易/补给反复被打断，先脱身", TimeSpan.FromSeconds(5));
+
+                            return;
+                        }
+
+                        if (State == BotState.Trade)
+                            FinishTrade("交易途中被攻击，先还手");
+
+                        EnterState(BotState.Fight, "交易/补给途中被攻击，先还手", TimeSpan.FromSeconds(10));
+
+                        return;
+                    }
+                }
 
                 switch (State)
                 {
@@ -1320,6 +1683,28 @@ namespace Server.Bots
 
         private void ProcessIdle()
         {
+            // P44①（2026-11-29 实测）：**队员掉队时不许「去刷怪点」**。
+            // 现场 T1 队员 冷刃客（BOT#20）：
+            //   `Travel → Idle：到达目标图，归队` → `Idle → GoHunt：去刷怪点 168,17`
+            //   → 越跑越远（距队长 29 → 73 → 111 → 122 格）→ 队长在 18 格内永远等不到，
+            //   整队停在石刻墓穴2层。诊断日志 14 条全部只指向这一个人。
+            // 处理：队伍已出发（Assembled）且自己离队长超过归队半径 → 什么都不做，
+            // 交给 `ProcessTeamFollow` 的归队分支把人带回去。
+            if (Team != null && Team.Assembled)
+            {
+                PlayerObject teamLeader = Team.Leader?.Player;
+
+                if (teamLeader?.CurrentMap != null
+                    && teamLeader.CurrentMap == _player.CurrentMap
+                    && BotNavigator.Distance(_player.CurrentLocation, teamLeader.CurrentLocation)
+                       > Math.Max(2, Config.BotTeamRegroupDistance))
+                {
+                    LastDetail = "掉队太远，先归队";
+
+                    return;
+                }
+            }
+
             if (SEnvir.Now < _stateDeadline) return;
 
             // 城里闲逛（P2-3）：还没到点就继续在城里晃，不急着出城。
@@ -1365,6 +1750,33 @@ namespace Server.Bots
             // 没有超时出口就会永远耗在 GoHunt 里 —— 既不会打怪也不会去补给。
             if (SEnvir.Now >= _stateDeadline)
             {
+                // P47（2026-11-29 实测）：**超时的刷怪点必须拉黑，否则永远在两点间往返**。
+                //
+                // 现场 BOT#46（队长 铁骨）：`168,72 → 161,102 → 168,72 → 168,72 → 161,102 → 168,72`
+                // 8 分钟内在这两个点之间来回跑；BOT#23（横刀立）同样在 `135,70` 与 `158,83` 之间打转。
+                // 原因：P46② 以怪为中心选点后，候选就是「最近的 20 只怪」——
+                // 走不到的那个点如果不拉黑，下次选点它还是最近的怪，又被选回来。
+                // 拉黑（默认 TTL 3 分钟）后逐点淘汰，搜索范围自然向外扩，最后才跨图。
+                // P57：`_huntPoint` 可能已被别处清空（现场 BOT#19 超时日志有、拉黑日志没有），
+                // 用 `_lastHuntPoint` 兜底，保证「走不到的点」一定会被拉黑。
+                Point failedPoint = _huntPoint != default ? _huntPoint : _lastHuntPoint;
+
+                if (failedPoint != default)
+                {
+                    BotBadHuntPoints.Mark(_player.CurrentMap?.Info?.Index ?? 0, failedPoint);
+
+                    BotLog.Debug(Profile.Seq, string.Format(
+                        "刷怪点 {0},{1} 走不到（超时），拉黑 3 分钟", failedPoint.X, failedPoint.Y));
+
+                    _lastFailedHuntPoint = failedPoint;
+                    _lastFailedHuntAt = SEnvir.Now;
+
+                    _huntPoint = default;
+                    _lastHuntPoint = default;
+                }
+
+                _nextHuntPickAllowed = SEnvir.Now.AddSeconds(3);
+
                 EnterState(BotState.Idle, "去刷怪点超时，换个地方", TimeSpan.FromSeconds(3));
                 return;
             }
@@ -1448,11 +1860,57 @@ namespace Server.Bots
                         "到达刷怪点 {0},{1}，30 格内怪 {2} 只、全图怪 {3} 只",
                         _huntPoint.X, _huntPoint.Y, arrivedNear, CountMapMonsters()));
 
-                    // P2（2026-11-21）：**走到空点就按片拉黑**，别再反复跑同一个空点。
-                    // 实测 32.6% 的到达点是空的（30 格内 0 怪），假人于是「到达 → 没怪 → 换点 →
-                    // 又到空点」，到达刷怪点 95.5 次/分钟（基线 18.4）。
+                    // 空点（怪被清空 / 还没刷新）：**立即换点，不等 60 秒、也不拉黑**。
+                    //
+                    // 2026-11-25 实测修正：原来这里只 MarkArea 然后切 Fight 等 60 秒 ——
+                    // 生产日志「到达刷怪点 83,15，30 格内怪 0 只、全图怪 730 只」后就是干等，
+                    // 而且拉黑 7×7 一片，几分钟把整图候选点全拉黑，
+                    // 最后变成「候选 40 个全部走不到（被拉黑 40 个）」→ 假人彻底不动。
+                    // 空点是**临时状态**（怪被队友清完了），不是「走不到」的地形属性，不该拉黑。
                     if (arrivedNear == 0 && _huntPoint != default)
-                        BotBadHuntPoints.MarkArea(_player.CurrentMap?.Info?.Index ?? 0, _huntPoint);
+                    {
+                        // P46③（2026-11-29 实测）：**先找 60 格内最近的怪，别急着换点**。
+                        // 现场：`到达刷怪点 19,15，30 格内怪 0 只、全图怪 708 只` ——
+                        // 怪就在 30 格开外，原来直接判「空点」换点，结果全服 95 次/分钟狂换。
+                        List<MonsterObject> widerMonsters = BotPerception.GetMonstersAround(_player, 60);
+
+                        MonsterObject closestMonster = null;
+                        int closestDistance = int.MaxValue;
+
+                        foreach (MonsterObject candidateMonster in widerMonsters)
+                        {
+                            if (candidateMonster == null || candidateMonster.Dead || candidateMonster.Node == null) continue;
+
+                            int distance = BotNavigator.Distance(_player.CurrentLocation, candidateMonster.CurrentLocation);
+
+                            if (distance >= closestDistance) continue;
+
+                            closestDistance = distance;
+                            closestMonster = candidateMonster;
+                        }
+
+                        if (closestMonster != null)
+                        {
+                            _huntPoint = closestMonster.CurrentLocation;
+
+                            MarkHuntProgress();
+
+                            BotLog.Debug(Profile.Seq, string.Format(
+                                "空点 30 格内没怪，但 {0} 格外有怪，直接过去", closestDistance));
+
+                            EnterState(BotState.GoHunt, "空点附近有怪，去 60 格内的", TimeSpan.FromSeconds(10));
+
+                            return;
+                        }
+
+                        // P46④：真的没怪才换点，并给 3 秒冷却（防 95 次/分钟的狂换）。
+                        _huntPoint = default;
+                        _nextHuntPickAllowed = SEnvir.Now.AddSeconds(3);
+
+                        EnterState(BotState.Idle, "刷怪点是空的，立即换点", TimeSpan.FromSeconds(1));
+
+                        return;
+                    }
 
                     EnterState(BotState.Fight, "到达刷怪点，开始找怪", TimeSpan.FromSeconds(60));
                     return;
@@ -2053,21 +2511,6 @@ namespace Server.Bots
                 return;
             }
 
-            // 战斗中从背包补装弹药（2026-11-18）：
-            // 装备槽受 StackSize 限制，10000 份里大部分躺在背包；槽空了不补装，
-            // 明明「库存 9000 份」也会断弹（技能有动画、扣蓝、零伤害）。
-            if (_player.Class == MirClass.Taoist && SEnvir.Now >= _nextAmmoEquipTime)
-            {
-                _nextAmmoEquipTime = SEnvir.Now.AddSeconds(2);
-
-                foreach ((EquipmentSlot slot, MagicType _) in BotSkills.AmmoSkills(_player))
-                {
-                    if (BotSkills.CountEquip(_player, slot) >= 100) continue;
-
-                    BotActions.TryEquipAmmo(_player, slot);
-                }
-            }
-
             // 道士补召宠物（3-4，2026-11-17）：战斗前补召 + 宠物死亡补召，共用一个检查点。
             // 宠物战死时引擎 Die() 自动从 Player.Pets 移除，所以「宠物位没满」这一个判据
             // 同时覆盖两个场景：开打前没宠物 → 补召；打着打着宠物死了 → 补召。
@@ -2075,9 +2518,13 @@ namespace Server.Bots
             // 节流 1 秒：引擎召唤有 500ms 延迟（DelayedAction）且施放失败不写冷却，
             // 不节流会在延迟窗口内每帧重试、空放烧蓝耗符（见 TrySummonPet 注释）。
             // 守卫区（安全区）不召、宠物位满不召、蓝/符不够不召——门控全在 TrySummonPet 里。
-            if (_player.Class == MirClass.Taoist && SEnvir.Now >= _nextSummonCheckTime)
+            // P50（2026-11-29 实测）：这里也要认「召唤熔断」，否则熔断后这个 1 秒节流的入口
+            // 照样每秒召一次（现场 雷霆 15:42~15:54 召唤 258 次，熔断形同虚设）。
+            if (_player.Class == MirClass.Taoist
+                && SEnvir.Now >= _summonBlockUntil
+                && SEnvir.Now >= _nextSummonCheckTime)
             {
-                _nextSummonCheckTime = SEnvir.Now.AddMilliseconds(1000);
+                _nextSummonCheckTime = SEnvir.Now.AddMilliseconds(3000);
 
                 MagicType summon = BotSkills.TrySummonPet(_player);
 
@@ -3165,11 +3612,18 @@ namespace Server.Bots
         /// 跨图靠 <see cref="AutoPathService.TryStart"/>（244 张图的 CanAutoPath 已全开，
         /// 真正的进出限制仍由 <c>MovementInfo</c> 把关：等级、钥匙、副本、BOSS）。
         /// </summary>
-        private bool TryTravelToHuntMap()
+        private bool TryTravelToHuntMap(MapInfo forcedMap = null)
         {
             Map current = _player.CurrentMap;
 
             if (current?.Info == null) return false;
+
+            // 组队（2026-11-26 用户定案）：**队伍成员一律不能自主跨图**。
+            //   队长：只能通过 ProcessTeamLead 的 forcedMap 走。
+            //   队员：只能通过 ProcessTeamFollow（它直接 EnterState(Travel)，不经过这里）。
+            // 原来只拦队长，队员会自己跑去刷怪图（用户现场：传送到队长同图后又跑去刷怪地图）。
+            if (forcedMap == null && Team != null)
+                return false;
 
             // 刚换完图：先在本图待够 90 秒再考虑走（只有本图确实没这个等级的怪才放行）。
             // 见 _travelCooldown 的注释 —— 两跳把跨图成本降到 1 秒后，不设这条会形成零成本折返。
@@ -3189,6 +3643,137 @@ namespace Server.Bots
             {
                 _lastTravelFrom = current.Info;
                 _lastTravelTime = SEnvir.Now;
+            }
+
+            // 队伍带队（2026-11-25）：指定目标图时**只去那张图**，而且**直接 A* 走过去**。
+            //
+            // 为什么不复用下面的「回城中转 → 六合石传送」那套：
+            // 队伍的目标是「石刻墓穴 1 层 → 2 层」这种相邻层，回城再传纯属绕路，
+            // 而且回城路上还要穿过怪群（正是用户说的「半路落单被围死」）。
+            // 直接 AutoPath 逐图走过去，路上被怪打就 Fight → 打完接续 Travel（既有机制）。
+            //
+            // **放在候选构造之前**：候选那套是「全服刷怪区 × 等级窗口」的 LINQ，
+            // 带队场景用不上（每 15 秒一次 × 20 个队长），先返回能省掉这些开销。
+            if (forcedMap != null)
+            {
+                // A″（2026-11-26 用户定案）：**目标图是洞穴时，先传送门户城，再 A\* 收尾**。
+                //
+                // 六合石只连主城，BFS 图里没有洞穴节点 → 原来 `FindRoute(潘夜岛, 155)` 必然 null，
+                // 多跳分支被跳过 → 落到 A*（潘夜岛 → 155 不连通）→ 失败 128 次。
+                // 正确路径：潘夜岛 →(六合石) 潘夜村 →(六合石) 比奇城 →(六合石) 失乐园 →(A*) 155。
+                MapInfo portal = null;
+
+                if (!BotTeleportGraph.HasNode(forcedMap.Index))
+                {
+                    // 门户城：失乐园[5]（已验证能 A* 到石刻墓穴），退比奇城[1]。
+                    portal = BotTeleportGraph.Resolve(5) ?? BotTeleportGraph.Resolve(1);
+                }
+
+                MapInfo routeTarget = portal ?? forcedMap;
+
+                // 多跳传送优先（2026-11-26 用户定案「队长也优先六合石」）：
+                // 目标图是**有石头的主城**、或「洞穴 + 门户城」时，直接 BFS 找路线传送，不走路。
+                //
+                // A‴（2026-11-26 现场 石心胆）：条件从 `InSafeZone` 改为 **`HasNode(当前图)`**。
+                // 石心胆在潘夜岛（城镇、有六合石）但**不在安全区内** → 原条件永远跳过传送 →
+                // 落到 A*（潘夜岛→155 不连通）→ 失败；而它又没回城卷（卷=0）→ 完全无法移动。
+                // 六合石 NPC 就在城里，走过去就能用，不该要求站在安全区内。
+                if (BotTeleportGraph.HasNode(current.Info.Index) && current.Info != routeTarget)
+                {
+                    List<int> route = BotTeleportGraph.FindRoute(current.Info.Index, routeTarget.Index, 4);
+
+                    if (route != null && route.Count > 0)
+                    {
+                        _travelMap = routeTarget;
+                        _travelPoint = default;
+                        _travelVia = null;
+
+                        _travelHops.Clear();
+                        _travelHops.AddRange(route);
+
+                        // 同步给队员（2026-11-26 用户要求「队员跟队长同路径」）：
+                        // 起点相同的队员直接复用这条路线，不再各自 FindRoute。
+                        if (Team != null && TeamRole == BotTeamRole.Leader)
+                            Team.SetLeaderRoute(current.Info, routeTarget, route);
+
+                        BotLog.Info(Profile.Seq, string.Format("带队传送：{0} → {1}（{2} 跳，再 A* 去 {3}）",
+                            current.Info.Description, routeTarget.Description, route.Count, forcedMap.Description));
+
+                        EnterState(BotState.Teleport,
+                            string.Format("带队 {0} 跳传送到 {1}", route.Count, routeTarget.Description),
+                            TimeSpan.FromMinutes(5));
+
+                        return true;
+                    }
+                }
+
+                List<RespawnInfo> forced = SEnvir.RespawnInfoList.Binding
+                    .Where(x => x.Region?.Map == forcedMap && x.Monster != null)
+                    .ToList();
+
+                if (forced.Count == 0)
+                {
+                    BotLog.Debug(Profile.Seq, string.Format("带队失败：目标图 {0} 没有刷怪区", forcedMap.Description));
+                    return false;
+                }
+
+                // 就近点优先：先试离队长当前位置最近的刷怪区，走不通再换下一个。
+                forced.Sort((a, b) =>
+                {
+                    List<Point> pa = a.Region.PointList;
+                    List<Point> pb = b.Region.PointList;
+
+                    int da = pa == null || pa.Count == 0
+                        ? int.MaxValue
+                        : BotNavigator.Distance(_player.CurrentLocation, pa[0]);
+
+                    int db = pb == null || pb.Count == 0
+                        ? int.MaxValue
+                        : BotNavigator.Distance(_player.CurrentLocation, pb[0]);
+
+                    return da.CompareTo(db);
+                });
+
+                foreach (RespawnInfo candidate in forced)
+                {
+                    List<Point> points = candidate.Region.PointList;
+
+                    if (points == null || points.Count == 0) continue;
+
+                    Point point = points[SEnvir.Random.Next(points.Count)];
+
+                    if (!AutoPathService.Instance.TryStart(_player, forcedMap, point)) continue;
+
+                    _travelMap = forcedMap;
+                    _travelPoint = point;
+                    _travelVia = null;
+                    _travelFailures = 0;
+                    _emptyHunts = 0;
+                    _lastHuntSuccessTime = SEnvir.Now;
+
+                    // 同步给队员（2026-11-26 A 项）：**A\* 跨图也要同步**。
+                    // 原来只在多跳传送分支 `SetLeaderRoute`，队长走 A\* 时队员拿不到路线 →
+                    // 自己的多跳/直达/烧卷全断 → 原地不动（现场：17:30 后队员零日志）。
+                    // hops 为空表示「没有中转城，直接 A\* 到 destination」。
+                    if (Team != null && TeamRole == BotTeamRole.Leader)
+                        Team.SetLeaderRoute(current.Info, forcedMap, null);
+
+                    BotMapClaims.Claim(forcedMap.Index, Profile.Seq);
+
+                    BotLog.Info(Profile.Seq, string.Format("带队前往 {0}[{1}]（从 {2}[{3}] 出发）",
+                        forcedMap.Description, forcedMap.Index,
+                        current.Info.Description, current.Info.Index));
+
+                    EnterState(BotState.Travel, string.Format("带队前往 {0}", forcedMap.Description), TimeSpan.FromMinutes(5));
+
+                    NoteDeparture();
+
+                    return true;
+                }
+
+                BotLog.Debug(Profile.Seq, string.Format("带队失败：去 {0} 的路线都走不通", forcedMap.Description));
+
+                return false;
             }
 
             // 等级窗口：能打得动（≤ 自己+4）且不至于太低（≥ 自己-8，否则经验少得没意义）。
@@ -3437,6 +4022,58 @@ namespace Server.Bots
                     }
                 }
 
+                // 阶段 A-3（P53，2026-11-29）：**传送到目标洞穴的「入口城」，再走最后一段**。
+                //
+                // 现场：`跨图(A*)：比奇城[1] → 潘夜石窟3层[152]` —— 从比奇城**一路走过去**。
+                // 但比奇城的六合石 5K 就能直达潘夜村，而潘夜村是潘夜石窟唯一的入口城
+                //（潘夜石窟1层 的入口只有 潘夜村 / 2层）。
+                // 阶段 A 只认「石头直达**目标图**」，练级图不是城的直达目标 → 全灭 → 直接掉到 A* 走路。
+                //
+                // 这里补一层：把「目标图的入口城」当作传送目标 —— `TryStartTeleport` 内部
+                // 已经支持 1 跳 / 2 跳（`TryFindTwoHopRoute`），所以失乐园 → 比奇城 → 潘夜村 也能走通。
+                foreach (RespawnInfo candidate in candidates)
+                {
+                    MapInfo caveMap = candidate.Region.Map;
+
+                    if (caveMap == null || caveMap == current?.Info) continue;
+                    if (pass == 0 && CountBotsOnMap(caveMap) >= MapCapacity) continue;
+
+                    // 取「该洞穴附近的**所有**入口城」，而不是盲选最近的一个 ——
+                    // 现场：`潘夜村 → 比奇城 → 再走进 幻影森林`，而潘夜村自己就连着幻影森林，
+                    // 传比奇城反而绕远。这里逐个试，当前图石头能直达哪个就用哪个。
+                    List<MapInfo> entranceCities = BotMapHops.FindCitiesAround(caveMap);
+
+                    // 当前图**本身就是入口城** → 直接走最后一段（交给阶段 B），不要传走。
+                    if (current?.Info != null && entranceCities.Contains(current.Info)) continue;
+
+                    MapInfo entranceCity = null;
+
+                    foreach (MapInfo city in entranceCities)
+                    {
+                        if (city == null) continue;
+                        if (BotMapBlacklist.Contains(city.Index)) continue;
+                        if (!TryStartTeleport(city, default)) continue;
+
+                        entranceCity = city;
+                        break;
+                    }
+
+                    if (entranceCity == null) continue;
+
+                    // 传送目标改成入口城，最终目标仍是洞穴（到了入口城会再规划进洞）。
+                    _travelMap = entranceCity;
+
+                    BotLog.Info(Profile.Seq, string.Format(
+                        "跨图(传送入口城)：{0}[{1}] → {2}[{3}] → 再走进 {4}[{5}]",
+                        current?.Info?.Description ?? "?", current?.Info?.Index ?? -1,
+                        entranceCity.Description, entranceCity.Index,
+                        caveMap.Description, caveMap.Index));
+
+                    NoteDeparture();
+
+                    return true;
+                }
+
                 // 阶段 B：一张能直达的都没有（本图没石头 / 没直达按钮）→ A* 逐格跨图。
                 foreach (RespawnInfo candidate in candidates)
                 {
@@ -3556,6 +4193,25 @@ namespace Server.Bots
             if (_travelMap == null)
             {
                 EnterState(BotState.Idle, "没有跨图目标", TimeSpan.FromSeconds(5));
+                return;
+            }
+
+            // P21（2026-11-28 实测）：**同图导航要整体早退，不能只跳过「到达判定」**。
+            // 现场 BOT#13（队长 荡寇人）：`Restock → Travel：集合：跑向安全区` 之后立刻
+            // `跨图进行中：在 沙巴克城堡（59,219），最短路点 185 个` ——
+            // 因为跳过到达判定后，下面的代码全是**为跨图设计的**（选传送石、算到目标图入口的 A*），
+            // 目标图 == 当前图时它照样去算跨图路径 → 在城里反复「跨图」185 点，
+            // 队伍 3.5 小时走不出沙巴克城堡。
+            //
+            // 同图导航只需要 AutoPath 自己走（引擎每帧推进），状态机什么都不用做。
+            if (_travelSameMapNav)
+            {
+                if (_player.AutoPath == null)
+                {
+                    _travelSameMapNav = false;
+                    EnterState(BotState.Idle, "同图导航结束", TimeSpan.FromSeconds(1));
+                }
+
                 return;
             }
 
@@ -3795,13 +4451,42 @@ namespace Server.Bots
                 return;
             }
 
-            // 已经到了
+            // 多跳队列（2026-11-26 用户要求「一跳不直达就 2/3/4 跳」）：
+            // 优先于老的单个 _travelVia。队列里是「中转城 MapInfo.Index」，
+            // 到了就弹掉继续下一跳；队列空 = 当前跳就是最终目标。
+            MapInfo hop = _travelHops.Count > 0
+                ? BotTeleportGraph.Resolve(_travelHops[0])
+                : (_travelVia ?? _travelMap);
+
+            if (hop == null)
+            {
+                _travelHops.Clear();
+                hop = _travelMap;
+            }
+
+            // 到达中转城 → 弹掉，下一帧继续下一跳（不转 GoHunt）。
+            if (_travelHops.Count > 0 && _player.CurrentMap?.Info == hop)
+            {
+                _travelHops.RemoveAt(0);
+
+                BotLog.Debug(Profile.Seq, string.Format("传送中转到达 {0}（剩余 {1} 跳）",
+                    hop.Description, _travelHops.Count));
+
+                // 城内走到石头可能要 60 秒以上，给下一跳重新计时。
+                if (_stateDeadline < SEnvir.Now.AddMinutes(2))
+                    _stateDeadline = SEnvir.Now.AddMinutes(2);
+
+                return;
+            }
+
+            // 已经到了最终目标
             if (_player.CurrentMap?.Info == _travelMap)
             {
                 ReleaseTravelClaim();
 
                 _travelMap = null;
                 _travelVia = null;
+                _travelHops.Clear();
                 _emptyHunts = 0;
                 _lastHuntSuccessTime = SEnvir.Now;
                 _blockedCount = 0;
@@ -3814,22 +4499,18 @@ namespace Server.Bots
                 // 等式「启动 = 在途 + 到达 + 放弃」因此永远差一截。
                 BotMetrics.TravelArrive();
 
+                // 队员：传送到达后**归队**，不自己找怪（2026-11-26 用户现场）。
+                // 原来统一切 GoHunt「传送到达，开始找怪」→ 队员传送到队长同图后自己去选刷怪点，
+                // 甚至跑到刷怪地图去，把队伍甩开。
+                if (Team != null && TeamRole != BotTeamRole.Leader)
+                {
+                    EnterState(BotState.Idle, "传送到达，归队", TimeSpan.FromSeconds(3));
+                    return;
+                }
+
                 EnterState(BotState.GoHunt, "传送到达，开始找怪", TimeSpan.FromSeconds(HuntTimeoutSeconds));
                 return;
             }
-
-            // 两跳：还没到中转图就先去中转图；到了中转图再换回最终目标。
-            // 判定用「当前图 == 中转图」，所以到了中转图这一帧自动切到最终目标，不需要额外状态。
-            bool atHop = _travelVia != null && _player.CurrentMap?.Info == _travelVia;
-
-            if (atHop)
-            {
-                // 到了中转城：给第二跳重新计时（城内走到石头可能要 60 秒以上）。
-                if (_stateDeadline < SEnvir.Now.AddMinutes(2))
-                    _stateDeadline = SEnvir.Now.AddMinutes(2);
-            }
-
-            MapInfo hop = atHop || _travelVia == null ? _travelMap : _travelVia;
 
             if (SEnvir.Now >= _stateDeadline)
             {
@@ -4246,10 +4927,30 @@ namespace Server.Bots
         private int CountBotsOnMap(MapInfo map)
         {
             int count = 0;
+
+            // 队伍整体只占 1 个名额（2026-11-25 实测）：6 个人挤一张图不该算 6 个 ——
+            // 生产上 7 支队伍全被带队拉进 156，容量 18 被撑到 36/18，
+            // 队长连刷怪点都选不出来，原地卡了 20 分钟（日志：选点失败：同图满员 36/18）。
+            // 用 List 而不是 HashSet：队伍最多二十来支，线性查比建哈希表便宜。
+            List<uint> teamIds = null;
+
             foreach (PlayerObject player in SEnvir.Players)
             {
                 if (player?.Bot == null) continue;
                 if (player.CurrentMap?.Info != map) continue;
+
+                BotTeam team = player.Bot.Team;
+
+                if (team != null)
+                {
+                    uint leaderId = team.LeaderId;
+
+                    teamIds ??= new List<uint>(4);
+
+                    if (teamIds.Contains(leaderId)) continue;
+
+                    teamIds.Add(leaderId);
+                }
 
                 count++;
             }
@@ -4275,6 +4976,41 @@ namespace Server.Bots
             _target = null;
             _huntPoint = default;
             BotClaims.Release(boss, Profile.Seq);
+
+            // 队伍成员（2026-11-26 用户定案 B）：**只烧卷回城，不跨图逃避**。
+            // 跨图逃避会把队员带到更远的图（现场：被 250 级 BOSS 锁 → 逃去石刻墓穴4层），
+            // 离队长越来越远，队伍直接散掉。
+            if (Team != null && TeamRole != BotTeamRole.Leader)
+            {
+                if (BotActions.TryUseTownScroll(_player))
+                {
+                    BotLog.Info(Profile.Seq, string.Format(
+                        "队员遇 BOSS {0}（{1} 级），烧卷回城（不跨图逃避）", MonsterName(boss), boss.Level));
+
+                    EnterState(BotState.Restock, "遇 BOSS 回城补给", TimeSpan.FromMinutes(5));
+
+                    return true;
+                }
+
+                // 没卷：朝队长方向跑（同图才有意义），不跨图。
+                PlayerObject teamLeader = Team.Leader?.Player;
+
+                if (teamLeader != null && teamLeader.CurrentMap == _player.CurrentMap)
+                {
+                    BotLog.Info(Profile.Seq, string.Format(
+                        "队员遇 BOSS {0}（{1} 级），没卷 → 朝队长跑", MonsterName(boss), boss.Level));
+
+                    BotNavigator.TryStepTowards(_player, teamLeader.CurrentLocation);
+
+                    return true;
+                }
+
+                // 队长也不同图 / 没卷：原地不动等 BOSS 走开（跨图只会更远）。
+                BotLog.Info(Profile.Seq, string.Format(
+                    "队员遇 BOSS {0}（{1} 级），没卷也没队长位置 → 原地等待", MonsterName(boss), boss.Level));
+
+                return true;
+            }
 
             // T1（2026-11-21）：**血还够就跑开，不要一见 BOSS 就烧卷**。
             //
@@ -4681,7 +5417,23 @@ namespace Server.Bots
                         int travelNear = BotPerception.CountMonstersAround(_player, 3);
                         int travelHp = BotPerception.HealthPercent(_player);
 
-                        bool canKeepWalking = travelNear <= 1 && travelHp >= 55;
+                        bool canKeepWalking;
+
+                        if (Team != null)
+                        {
+                            // 队伍成员（2026-11-26 用户定案 A）：**只打贴身怪（≤2 格）**，远处被攻击继续走。
+                            // 现场（BOT#15 红凤凰）：每 2 秒被打断 → 追怪 15 秒追不到 → 再走 2 秒又被打断，
+                            // 一趟跨图永远走不完，掉队从 17 格涨到 102 格。
+                            // 血量阈值放宽到 40%：队员有道士治疗，不需要像单刷那样留 55%。
+                            int attackerDistance = BotNavigator.Distance(
+                                _player.CurrentLocation, attacker.CurrentLocation);
+
+                            canKeepWalking = attackerDistance > 2 && travelHp >= 40;
+                        }
+                        else
+                        {
+                            canKeepWalking = travelNear <= 1 && travelHp >= 55;
+                        }
 
                         if ((moving && canKeepWalking) || (SEnvir.Now < _travelResumeUntil && canKeepWalking))
                         {
@@ -4923,7 +5675,33 @@ namespace Server.Bots
             //
             // 注意：这里不能用 `return false` —— 后面的「日常卖货」还要跑。
             // 用条件包裹整段，任何一条不满足就往下落到日常卖货。
-            bool tryRestock = options.RestockPotionLow > 0
+            // P4-3（2026-11-27 用户定案）：**组队集合阶段不自己卖货/补给**，统一交给
+            // BotTeamFlow（组队专用流程）处理 —— 这是「组队流程与单刷流程分离」铁律的落地。
+            // 现场 影袭客：背包满 → 本函数想卖货 → 被 `EnterState` 的组队守卫改成 GoHunt →
+            // 既不能卖也不能动 → 每 30 秒刷一条「队员不自主卖货」，卡了 13 分钟。
+            bool teamAssembling = Team != null && !Team.Assembled;
+
+            // P6（2026-11-27 用户定案）：**队员入队后完全不自主卖货 / 补给**。
+            // 用户的设计是：卖货 + 修理 + 补给在**集合阶段一次性做完**，上报队长、队长收到全员就绪才出发；
+            // 行军和战斗阶段队员只负责跟随、战斗、拾取。
+            // 现场（BOT#14 暗影步等 6 个假人）：出发后捡到材料 → 触发卖货 → `EnterState(Trade)` 被组队守卫
+            // 改成 `GoHunt`，但本函数已经 `return true` 挡住组队跟随 → 既不卖也不跟 → 每 30 秒刷一条
+            // 「队员不自主卖货」卡死。正确做法是**根本不触发**，而不是拦下来改成别的状态。
+            //
+            // 背包满了怎么办：拾取逻辑本来就按 `FreeInventorySlots < 3` 跳过，不会卡；回城时再统一卖。
+            bool followerInTeam = IsTeamFollower && Team.Assembled;
+
+            // P9（2026-11-27 用户定案）：**队长已集合后也不自主卖货/补给/修理**。
+            // 现场 T1：队长 刀锋雪 17:34:48 `装备耐久见底了，回城修理` → 烧卷回城 →
+            // 5 名队员还在 155 深处 100+ 格 → 队长在城里、队员在洞里互相等 = 全队卡住。
+            // 兜底：**可修装备全部耐久归零**时必须回城（否则攻击力为 0，全队打不动）。
+            bool leaderMarching = TeamRole == BotTeamRole.Leader && Team.Assembled;
+
+            if (leaderMarching && AllRepairableEquipmentBroken())
+                leaderMarching = false;
+
+            bool tryRestock = !teamAssembling && !followerInTeam && !leaderMarching
+                              && options.RestockPotionLow > 0
                               && State != BotState.Restock
                               && State != BotState.Trade
                               && SEnvir.Now >= _restockCooldown;
@@ -4938,7 +5716,11 @@ namespace Server.Bots
                 ? BotActions.CountPotion(_player, Stat.Mana)
                 : int.MaxValue;
 
-            bool blueLow = tryRestock && NeedsManaPotion() && blue <= options.RestockPotionLow;
+            // 2026-11-27：低药阈值改为「目标的 25%」（按职业 + 负重算）。
+            GetPotionTargets(out _, out _, out int lowRedTarget, out int lowBlueTarget);
+
+            bool redLow = tryRestock && red <= lowRedTarget;
+            bool blueLow = tryRestock && NeedsManaPotion() && blue <= lowBlueTarget;
 
             // 弹药低位（步骤 3-3，2026-11-16）：断弹 = 道士技能全空放（有动画、扣蓝、零伤害），
             // 比红药见底更致命 —— 红药还够时弹药见底也要回城，不能等红药触发才顺带补。
@@ -4973,14 +5755,58 @@ namespace Server.Bots
                 // 城镇内不触发紧急补给 A/B，但**常规补给判定照常执行**（城里药店就在旁边）。
                 bool inTown = BotPerception.HasSafeZone(_player.CurrentMap?.Info);
 
-                if (inTown && !BotPerception.InSafeZone(_player) && SEnvir.Now >= _nextSafeWalkTime)
+                // P1（2026-11-27 实测）：**组队已集合出发 → 不再触发城镇脱战**。
+                // 现场 T1：队长 落日 14:17:45 出发去 156 → 14:17:46 被城镇脱战拉回安全点 (182,184) →
+                // 14:18:00 又出发 → 14:10 之后启动 37 次路径，全在原地转。
+                // 城镇脱战的目的是「被围时进圈自保」，队伍已经在带队行军时它只会帮倒忙。
+                bool teamMarching = Team != null && Team.Assembled;
+
+                if (!teamMarching
+                    && inTown && !BotPerception.InSafeZone(_player) && SEnvir.Now >= _nextSafeWalkTime)
                 {
                     _nextSafeWalkTime = SEnvir.Now.AddMilliseconds(500);
 
                     Point safe = TownPoint(_player.CurrentMap.Info);
 
-                    if (BotNavigator.TryStepTowards(_player, safe) == BotMoveResult.Moved)
-                        LastDetail = "在城镇被围，先走进安全区";
+                    // A（2026-11-26 用户定案）：**改用引擎 A\* 绕墙**。
+                    // 现场（T1 石心胆）：位置 185,184 → 安全点 182,181 只差 3 格但一直 Blocked，
+                    // 20 分钟不动 —— 贪心走位（TryStepTowards / TryStepAvoidingLive / TryStepAdjacent）
+                    // 都**不绕墙**，墙角一挡就永远过不去。避让活物只避人，不避地形。
+                    if (_player.AutoPath == null)
+                    {
+                        if (!AutoPathService.Instance.TryStart(_player, _player.CurrentMap.Info, safe))
+                        {
+                            // 引擎寻路启动失败 → 退回贪心（至少还能动一下）
+                            BotNavigator.TryStepTowards(_player, safe);
+                        }
+                    }
+
+                    BotMoveResult walkResult = BotMoveResult.Moved;
+
+                    if (walkResult == BotMoveResult.Moved)
+                    {
+                        // 2026-11-26 用户反馈：**不占用 LastDetail**。
+                        // 这条每 500ms 覆盖一次，后台「最近动作」就永远显示「在城镇被围，先走进安全区」，
+                        // 看不到真实的打怪/赶路/补给。脱战走位是背景行为，只保留诊断日志即可。
+                        _safeWalkFailCount = 0;
+                    }
+                    else
+                    {
+                        // C（2026-11-26 用户定案）：连续走不进 → 打诊断日志，
+                        // 便于区分「被怪挡死」还是「安全区点太远」。
+                        _safeWalkFailCount++;
+
+                        if (_safeWalkFailCount >= 20)
+                        {
+                            _safeWalkFailCount = 0;
+
+                            BotLog.Info(Profile.Seq, string.Format(
+                                "城镇脱战受阻：连续 20 次走不进安全区｜位置 {0},{1} → 安全点 {2},{3}，距离 {4} 格，结果 {5}",
+                                _player.CurrentLocation.X, _player.CurrentLocation.Y,
+                                safe.X, safe.Y,
+                                BotNavigator.Distance(_player.CurrentLocation, safe), walkResult));
+                        }
+                    }
                 }
 
                 // A + D（城镇内不做，见上面的 C′）
@@ -5023,7 +5849,7 @@ namespace Server.Bots
                 }
             }
 
-            if (emergency || (tryRestock && (red <= options.RestockPotionLow || blueLow || ammoLow)))
+            if (emergency || (tryRestock && (redLow || blueLow || ammoLow)))
             {
                 // 钱包连一瓶最便宜的药都买不起时，去药店也是空手而归。
                 //
@@ -5035,7 +5861,7 @@ namespace Server.Bots
                 // 资金门槛按触发原因分开算：红药触发要够买最便宜药，弹药触发要够买弹药
                 // （护身符/毒粉几十金一份）。只触发一个维度时，另一个维度不拦 ——
                 // 否则「红药够、弹药见底、钱够买弹药但不够买药」会被红药价误挡。
-                bool potionGoldOk = red <= options.RestockPotionLow || blueLow
+                bool potionGoldOk = redLow || blueLow
                     ? floorPrice <= 0 || GoldAmount() >= floorPrice
                     : true;
                 bool ammoGoldOk = ammoLow ? GoldAmount() >= AmmoRestockGoldFloor : true;
@@ -5053,7 +5879,7 @@ namespace Server.Bots
                     // 3 分钟实测经常卡在最后一段（2026-11-12：6 次失败里 4 次是「补给超时」）。
                     string reason = emergency
                         ? emergencyReason
-                        : ammoLow && red > options.RestockPotionLow && !blueLow
+                        : ammoLow && !redLow && !blueLow
                             ? "弹药见底，回城补给"
                             : blueLow && red > options.RestockPotionLow
                                 ? string.Format("蓝药只剩 {0} 瓶，回城补给", blue)
@@ -5074,7 +5900,9 @@ namespace Server.Bots
 
             // 6) 日常：背包满了要回城卖货腾格子（否则会永久卡在拾取态）；
             //    装备耐久归零会被引擎整件跳过（攻击力变 0），也要修。
-            if (State != BotState.Trade && TryStartTrade())
+            // P4-3：组队集合阶段跳过 —— 卖货由 BotTeamFlow（组队专用流程）的 Selling 步骤统一做。
+            if (!teamAssembling && !followerInTeam && !leaderMarching
+                && State != BotState.Trade && TryStartTrade())
                 return true;
 
             return false;
@@ -5435,6 +6263,10 @@ namespace Server.Bots
                 _restockSoldOnce = true;
 
                 // botMode: true —— 假人跳过「启用/保留清单」校验，否则一句 return 什么都不卖
+                // 方案 B（2026-11-29）：**一键回收前先换装**。
+                // 回收会把背包里的装备卖掉/存仓，之后再想换就没得换了。
+                TryEquipBetter();
+
                 _player.OneKeySell(storeToWarehouse: false, potionLevel: Options.RestockPotionLevel, botMode: true);
 
                 // 诊断日志（2026-11-23）：不只记出售件数，也记「为什么没卖」——
@@ -5746,6 +6578,10 @@ namespace Server.Bots
             if (bag == null) return "背包不可用";
 
             int red = 0, blue = 0, scrolls = 0, amulet = 0, poison = 0, equip = 0, other = 0, free = 0;
+
+            // P58（2026-11-29）：毒粉**按颜色分开统计** —— 道士只用一种毒时，光看总数分不清
+            // 是「背包只有一种粉」还是「换粉失败」。
+            int poisonGreen = 0, poisonRed = 0;
             int equipSellable = 0, otherSellable = 0, equipUnsellable = 0, otherUnsellable = 0;
             StringBuilder leftovers = new StringBuilder();
             StringBuilder blockedSample = new StringBuilder();
@@ -5779,6 +6615,10 @@ namespace Server.Bots
 
                     case ItemType.Poison:
                         poison += count;
+
+                        if (item.Info.Shape == 0) poisonGreen += count;
+                        else poisonRed += count;
+
                         continue;
                 }
 
@@ -5828,14 +6668,26 @@ namespace Server.Bots
                 }
             }
 
+            // P58（2026-11-29）：毒粉显示成 `毒 绿N/红M`，道士只用一种毒时一眼能看出是缺哪种。
+            int amuletTotal = amulet + BotSkills.CountEquip(_player, EquipmentSlot.Amulet);
+            int poisonTotal = poison + BotSkills.CountEquip(_player, EquipmentSlot.Poison);
+
+            UserItem equippedPoison = _player?.Equipment?[(int)EquipmentSlot.Poison];
+            int equippedGreen = equippedPoison?.Info?.ItemType == ItemType.Poison && equippedPoison.Info.Shape == 0
+                ? (int)equippedPoison.Count : 0;
+            int equippedRed = equippedPoison?.Info?.ItemType == ItemType.Poison && equippedPoison.Info.Shape != 0
+                ? (int)equippedPoison.Count : 0;
+
+            string poisonText = string.Format("毒 绿{0}/红{1}", poisonGreen + equippedGreen, poisonRed + equippedRed);
+
             return string.Format(
-                "红 {0} 蓝 {1} 卷 {2} 符 {3} 毒 {4} | 装备 {5}(可卖{6}/卖不掉{7}) 材料 {8}(可卖{9}/卖不掉{10}) " +
+                "红 {0} 蓝 {1} 卷 {2} 符 {3} {4} | 装备 {5}(可卖{6}/卖不掉{7}) 材料 {8}(可卖{9}/卖不掉{10}) " +
                 "| 空格 {11}/{12} 负重 {13}/{14}{15}{16}",
                 red, blue, scrolls,
                 // 弹药实际装在**装备槽**里（UseAmulet 读的是 Equipment），背包里通常是 0，
                 // 所以按「装备槽 + 背包」合计，否则快照永远显示 符0/毒0（2026-11-18）。
-                amulet + BotSkills.CountEquip(_player, EquipmentSlot.Amulet),
-                poison + BotSkills.CountEquip(_player, EquipmentSlot.Poison),
+                amuletTotal,
+                poisonText,
                 equip, equipSellable, equipUnsellable,
                 other, otherSellable, otherUnsellable,
                 free, bag.Length, _player.BagWeight, _player.Stats[Stat.BagWeight],
@@ -5974,9 +6826,12 @@ namespace Server.Bots
             int red = BotActions.CountPotion(_player, Stat.Health);
             int blue = BotActions.CountPotion(_player, Stat.Mana);
 
-            int redNeed = Math.Max(0, options.RestockBuyRed - red);
+            // 2026-11-27：目标按「职业 + 负重动态封顶」算（见 GetPotionTargets）。
+            GetPotionTargets(out int redTarget, out int blueTarget, out _, out _);
+
+            int redNeed = Math.Max(0, redTarget - red);
             // 不需要蓝药的（战士 24 级前）蓝药需求视为 0，避免误置「试过买药」触发补给失败判定
-            int blueNeed = NeedsManaPotion() ? Math.Max(0, options.RestockBuyBlue - blue) : 0;
+            int blueNeed = NeedsManaPotion() ? Math.Max(0, blueTarget - blue) : 0;
 
             bool bought = false;
 
@@ -5990,8 +6845,8 @@ namespace Server.Bots
             if (bought)
             {
                 LastDetail = string.Format("买药中：红 {0}/{1}、蓝 {2}/{3}，金币 {4}",
-                    BotActions.CountPotion(_player, Stat.Health), options.RestockBuyRed,
-                    BotActions.CountPotion(_player, Stat.Mana), options.RestockBuyBlue, gold);
+                    BotActions.CountPotion(_player, Stat.Health), redTarget,
+                    BotActions.CountPotion(_player, Stat.Mana), blueTarget, gold);
 
                 return;
             }
@@ -6131,9 +6986,22 @@ namespace Server.Bots
             int boughtAmulet = 0;
             int boughtPoison = 0;
 
+            // 毒粉**双色补足**（2026-11-25 用户要求）：绿毒粉（Shape 0）+ 红毒粉（Shape≠0）各补一半。
+            // 原来只买「最便宜的那种」（全是绿粉）→ 红毒永远上不去 → 施毒术无限补毒、火符放不出来。
+            if (BotSkills.AmmoSkills(_player).Any(x => x.Slot == EquipmentSlot.Poison))
+            {
+                int half = Math.Max(1, AmmoTarget / 2);
+
+                boughtPoison += EnsurePoisonStock(true, half, ref gold);
+                boughtPoison += EnsurePoisonStock(false, half, ref gold);
+            }
+
             foreach ((EquipmentSlot slot, MagicType _) in BotSkills.AmmoSkills(_player))
             {
-                ItemType itemType = slot == EquipmentSlot.Poison ? ItemType.Poison : ItemType.Amulet;
+                // 毒粉已在上面按双色补齐，这里跳过（否则又会只买最便宜的绿粉）。
+                if (slot == EquipmentSlot.Poison) continue;
+
+                ItemType itemType = ItemType.Amulet;
 
                 // 先把背包里已有的装上（上一轮买了但没装、或者捡到过），再算还缺多少 ——
                 // 否则会重复买，越攒越多纯压负重。
@@ -6260,6 +7128,57 @@ namespace Server.Bots
             FinishRestock(string.Format("补给结束：护身符 {0}、毒药粉 {1}，金币 {2}",
                 BotSkills.CountEquip(_player, EquipmentSlot.Amulet),
                 BotSkills.CountEquip(_player, EquipmentSlot.Poison), gold));
+        }
+
+        /// <summary>
+        /// 把某种颜色的毒药粉补到 <paramref name="target"/> 份（2026-11-25）。
+        /// <para>
+        /// 切块下单 + 负重 / 金币 / 堆叠上限校验，逻辑与护身符那段一致 ——
+        /// 之所以单独写一份：毒粉要按 **Shape 分绿/红两次买**，不能混在「只买最便宜」的循环里。
+        /// </para>
+        /// </summary>
+        private int EnsurePoisonStock(bool green, int target, ref long gold)
+        {
+            int have = BotActions.CountPoisonDust(_player, green);
+            int need = Math.Max(0, target - have);
+
+            if (need <= 0) return 0;
+
+            NPCGood good = BotActions.FindAmmoGood(_player, ItemType.Poison, gold, green);
+
+            if (good == null) return 0;
+
+            int per = Math.Max(0, good.Item.Weight);
+            int stack = good.Item.StackSize > 0 ? good.Item.StackSize : 1;
+            int got = 0;
+
+            for (int chunk = 0; chunk < 40 && got < need; chunk++)
+            {
+                long freeWeight = Math.Max(0, _player.Stats[Stat.BagWeight] - _player.BagWeight);
+                int byWeight = per <= 0 ? int.MaxValue : (int)Math.Min(int.MaxValue, freeWeight / per);
+
+                int want = Math.Min(need - got, stack);
+                want = Math.Min(want, byWeight - got);
+
+                if (want > 0)
+                    want = (int)Math.Min(want, gold / Math.Max(1, good.Cost));
+
+                if (want <= 0) break;
+
+                int before = BotActions.CountPoisonDust(_player, green);
+
+                BotActions.TryBuy(_player, good.Index, want);
+
+                // 用实际到手数量判定（背包满 / 负重超时引擎会静默拒绝）。
+                int gained = BotActions.CountPoisonDust(_player, green) - before;
+
+                if (gained <= 0) break;
+
+                got += gained;
+                gold -= (long)gained * good.Cost;
+            }
+
+            return got;
         }
 
         /// <summary>弹药库存是否还没到目标（分批下单用，2026-11-18）。</summary>
@@ -6431,7 +7350,8 @@ namespace Server.Bots
 
             int perBottle = (int)Math.Min(int.MaxValue, gold / Math.Max(1, need));
 
-            NPCGood good = BotActions.FindPotionGood(_player, restoreStat, perBottle, maxRestore);
+            NPCGood good = BotActions.FindPotionGood(_player, restoreStat, perBottle, maxRestore,
+                preferZeroWeight: Config.BotRestockPreferZeroWeight);
 
             // 挑不到档位时的退路：**只放宽恢复量上限，预算保持 perBottle 不变**。
             //
@@ -6966,6 +7886,29 @@ namespace Server.Bots
 
                 UserItem current = player.Equipment[(int)slot];
 
+                // 方案 A（2026-11-29）：**当前装备耐久归零 → 无条件替换**。
+                // 引擎把 0 耐久的装备当「已损坏」，属性不计、修理铺也不收（不可逆）。
+                // 而 EquipmentScore 只看属性分，0% 和 100% 评分完全一样 →
+                // 假人宁可戴着 0% 的钢手镯，也不会换背包里满耐久的同款。
+                // 现场 T1 队长 月下客：钢手镯/金戒指/古铜戒指/皮鞋 全是 0/14。
+                bool currentBroken = current?.Info != null
+                                     && current.Info.Durability > 0
+                                     && current.CurrentDurability <= 0;
+
+                if (currentBroken)
+                {
+                    // 能穿就换上（不再比评分），取「背包里耐久最高的那件」
+                    int brokenPick = EquipmentScore(item);
+
+                    if (brokenPick > bestScore)
+                    {
+                        bestScore = brokenPick;
+                        bestSlot = i;
+                    }
+
+                    continue;
+                }
+
                 int score = EquipmentScore(item);
                 int currentScore = current == null ? 0 : EquipmentScore(current);
 
@@ -7068,7 +8011,35 @@ namespace Server.Bots
         {
             int slot = FindBetterEquipment(_player);
 
-            if (slot < 0) return;
+            if (slot < 0)
+            {
+                // 方案 D（2026-11-29）：**0 耐久且背包没有替代品 → 告警**。
+                // 以前完全静默，后台看不出「这个假人戴着 0% 装备在打怪」。
+                if (SEnvir.Now >= _nextBrokenEquipWarn)
+                {
+                    List<string> broken = new List<string>();
+
+                    foreach (UserItem worn in _player.Equipment)
+                    {
+                        if (worn?.Info == null) continue;
+                        if (worn.Info.Durability <= 0) continue;
+                        if (worn.CurrentDurability > 0) continue;
+
+                        broken.Add(worn.Info.ItemName ?? "?");
+                    }
+
+                    if (broken.Count > 0)
+                    {
+                        _nextBrokenEquipWarn = SEnvir.Now.AddMinutes(10);
+
+                        BotLog.Warn(Profile.Seq, string.Format(
+                            "装备耐久为 0 且背包没有可替换的同类：{0}（属性不计、修理铺不收）",
+                            string.Join("、", broken)));
+                    }
+                }
+
+                return;
+            }
 
             UserItem item = _player.Inventory[slot];
 
@@ -7197,6 +8168,11 @@ namespace Server.Bots
                     _sellCooldown = SEnvir.Now.AddSeconds(20);
 
                     BotLog.Debug(Profile.Seq, "剩下的可卖物品找不到收购商，先放着");
+
+                    // B（2026-11-26 用户定案）：**找不到收购商时用一键回收兜底**。
+                    // Trade 依赖 NPC 收购页，OneKeySell 按数据库价格直接卖、只要 InSafeZone ——
+                    // 否则背包一直满，集合阶段每帧 return false 会死循环。
+                    TryOneKeySellFallback("找不到收购商");
                 }
             }
 
@@ -7265,6 +8241,103 @@ namespace Server.Bots
         /// 宁可多跑一趟卖货，也别让假人一直空跑回城。
         /// </para>
         /// </summary>
+        /// <summary>
+        /// 本次补给的目标瓶数 + 低药阈值（2026-11-27 用户定案：**负重动态封顶**）。
+        /// <para>
+        /// 为什么必须按职业 + 负重算：28 级负重只有 战士 312 / 法师 207 / 道士 246 / 刺客 262，
+        /// 而 V 档药水**每瓶重 3** —— 150 瓶就是 450，远超上限，买了也进不了背包。
+        /// </para>
+        /// <para>
+        /// 目标 = min(职业配置, 负重还能装下的瓶数)；红蓝按配置比例分摊。
+        /// 低药阈值 = 目标的 25%（原来固定 5，导致"只剩 6 瓶还在打"）。
+        /// </para>
+        /// </summary>
+        private void GetPotionTargets(out int redTarget, out int blueTarget, out int lowRed, out int lowBlue)
+        {
+            int redCfg;
+            int blueCfg;
+
+            switch (_player.Class)
+            {
+                case MirClass.Warrior:
+                    redCfg = Math.Max(0, Config.BotRestockRedWarrior);
+
+                    // P24（2026-11-28 用户要求）：战士 24 级起有耗蓝技能，必须带蓝药。
+                    // 原来写死 0 → 技能放不出来。
+                    blueCfg = NeedsManaPotion() ? Math.Max(0, Config.BotRestockBlueWarrior) : 0;
+                    break;
+
+                case MirClass.Assassin:
+                    redCfg = Math.Max(0, Config.BotRestockRedAssassin);
+
+                    // P24：刺客技能同样耗蓝。
+                    blueCfg = NeedsManaPotion() ? Math.Max(0, Config.BotRestockBlueAssassin) : 0;
+                    break;
+
+                case MirClass.Wizard:
+                    redCfg = Math.Max(0, Config.BotRestockRedWizard);
+                    blueCfg = NeedsManaPotion() ? Math.Max(0, Config.BotRestockBlueWizard) : 0;
+                    break;
+
+                default:
+                    redCfg = Math.Max(0, Config.BotRestockRedTaoist);
+                    blueCfg = NeedsManaPotion() ? Math.Max(0, Config.BotRestockBlueTaoist) : 0;
+                    break;
+            }
+
+            // 2026-11-27 用户定案：**零负重药模式**。
+            // 生命丸 / 魔法丸 系列 Weight=0、堆叠 750，一格装 750 瓶，完全不受负重限制；
+            // 假人已有 1000 万援助金币，直接按「每种 BotRestockPotionTargetCount(750) 瓶」买，
+            // 不再走下面的负重封顶（那是给金创药/魔法药这种每瓶重 3 的药准备的）。
+            if (Config.BotRestockPreferZeroWeight)
+            {
+                redTarget = redCfg > 0 ? Math.Max(0, Config.BotRestockPotionTargetCount) : 0;
+                blueTarget = blueCfg > 0 ? Math.Max(0, Config.BotRestockPotionTargetCount) : 0;
+
+                lowRed = redTarget / 4;
+                lowBlue = blueTarget / 4;
+
+                return;
+            }
+
+            // 负重余量：上限 − 非药负重 − 拾取预留 − 回城卷重量
+            const int potionWeight = 3;    // V 档（最坏情况）
+            const int lootReserve = 50;    // 留给拾取物
+
+            int redNow = BotActions.CountPotion(_player, Stat.Health);
+            int blueNow = BotActions.CountPotion(_player, Stat.Mana);
+
+            int usedByPotions = (redNow + blueNow) * potionWeight;
+            int nonPotionWeight = Math.Max(0, _player.BagWeight - usedByPotions);
+
+            int scrollTarget = Math.Max(0, Options.RestockBuyTownScroll);
+
+            int room = _player.Stats[Stat.BagWeight] - nonPotionWeight - lootReserve - scrollTarget;
+            int maxBottles = Math.Max(0, room / potionWeight);
+
+            int totalCfg = redCfg + blueCfg;
+
+            if (totalCfg <= maxBottles)
+            {
+                redTarget = redCfg;
+                blueTarget = blueCfg;
+            }
+            else if (totalCfg > 0)
+            {
+                // 装不下：按配置比例分摊（法师蓝多、战士红多，各自保比例）
+                redTarget = redCfg * maxBottles / totalCfg;
+                blueTarget = maxBottles - redTarget;
+            }
+            else
+            {
+                redTarget = 0;
+                blueTarget = 0;
+            }
+
+            lowRed = redTarget / 4;
+            lowBlue = blueTarget / 4;
+        }
+
         private bool NeedsMoneyForRestock()
         {
             BotOptions options = Options;
@@ -7274,8 +8347,10 @@ namespace Server.Bots
             int red = BotActions.CountPotion(_player, Stat.Health);
             int blue = BotActions.CountPotion(_player, Stat.Mana);
 
-            int redNeed = Math.Max(0, options.RestockBuyRed - red);
-            int blueNeed = NeedsManaPotion() ? Math.Max(0, options.RestockBuyBlue - blue) : 0;
+            GetPotionTargets(out int moneyRedTarget, out int moneyBlueTarget, out _, out _);
+
+            int redNeed = Math.Max(0, moneyRedTarget - red);
+            int blueNeed = NeedsManaPotion() ? Math.Max(0, moneyBlueTarget - blue) : 0;
 
             if (redNeed == 0 && blueNeed == 0) return false;
 
@@ -7295,6 +8370,28 @@ namespace Server.Bots
         }
 
         /// <summary>有没有耐久归零的装备（这类装备会被引擎整件跳过、不计属性）。</summary>
+        /// <summary>
+        /// 可修装备是否**全部**耐久归零（P9 兜底：这时候队长必须回城，否则全队打不动）。
+        /// </summary>
+        private bool AllRepairableEquipmentBroken()
+        {
+            bool any = false;
+
+            foreach (UserItem item in _player.Equipment)
+            {
+                if (item?.Info == null) continue;
+                if (item.Info.Durability <= 0) continue;
+                if (!item.Info.CanRepair) continue;
+                if (item.MaxDurability <= 0) continue;
+
+                any = true;
+
+                if (item.CurrentDurability > 0) return false;
+            }
+
+            return any;
+        }
+
         private bool HasBrokenEquipment()
         {
             foreach (UserItem item in _player.Equipment)
@@ -7307,7 +8404,10 @@ namespace Server.Bots
                 // 原来只认「正好 0」，可界面按整数百分比显示 —— 剩 0.4% 也显示 0%，
                 // 而 HasBrokenEquipment 判不出来，于是那件装备一直挂在 0% 没人修。
                 // 改成「剩余 <= 15% 就去修」，配合 10 分钟冷却，既不会刷屏也不会穿到烂。
-                if (!BotItemRules.NeedsRepair(item.CurrentDurability, item.MaxDurability, RepairDurabilityPercent))
+                // 组队集合阶段（_repairAllEquipment）用 100% = **任意未满都修**。
+                int repairPercent = _repairAllEquipment ? 100 : RepairDurabilityPercent;
+
+                if (!BotItemRules.NeedsRepair(item.CurrentDurability, item.MaxDurability, repairPercent))
                     continue;
 
                 return true;
@@ -7599,6 +8699,26 @@ namespace Server.Bots
             return false;
         }
 
+        /// <summary>
+        /// 一键回收兜底（2026-11-26 B 项）：找不到 NPC 收购商时用。
+        /// <para>
+        /// `Trade` 依赖 NPC 收购页（找不到就「没有任何地图收 X，放弃」），而 `OneKeySell`
+        /// 按数据库价格直接卖、只要求 `InSafeZone` —— 背包满时必须有这条兜底，
+        /// 否则会卡在「卖不掉 → 背包满 → 集合阶段 return false」的死循环里。
+        /// </para>
+        /// </summary>
+        private void TryOneKeySellFallback(string reason)
+        {
+            if (!_player.InSafeZone) return;
+
+            _player.OneKeySell(storeToWarehouse: false,
+                potionLevel: Options.RestockPotionLevel, botMode: true);
+
+            _restockSoldOnce = true;
+
+            BotLog.Info(Profile.Seq, string.Format("一键回收兜底（{0}）", reason));
+        }
+
         private bool SetTradeTarget(ItemType type)
         {
             _tradeItemType = type;
@@ -7691,39 +8811,106 @@ namespace Server.Bots
             // ② 绑定主城（回城卷直达，1 秒）
             Map homeMap = home == null ? null : SEnvir.GetMap(home);
 
-            if (home != null && HasRepairShopFor(homeMap, type) && !IsTradeMapBlocked(home)) return home;
+            if (home != null && HasRepairShopFor(homeMap, type) && !IsRepairMapBlocked(home)) return home;
 
             // ③ 全服找：按「六合石直达 → 两跳 → 其他」排序，同级挑索引最近的
             HashSet<int> direct = BotPerception.TeleportTargetsFrom(current?.Info ?? home);
 
-            MapInfo best = null;
-            int bestRank = int.MaxValue;
-            int bestDist = int.MaxValue;
+            MapInfo best;
 
-            foreach (MapInfo info in BotPerception.RepairMapsFor(type))
+            // P26（2026-11-28 实测）：**按类型找不到修理铺时退到「所有有修理页的地图」**。
+            // 现场：全服只有 4 个 Repair 页，且 Types 里没标 Weapon →
+            // `RepairMapsFor(Weapon)` 返回空 → 这里直接 null → 组队修理三轮全空跑、
+            // 首饰 0% 永远不修（T2 队长 横刀立 实测 钢手镯/银手镯/古铜戒指/草鞋 全是 0/14）。
+            List<MapInfo> repairMaps = BotPerception.RepairMapsFor(type);
+
+            if (repairMaps.Count == 0)
             {
-                if (info == null) continue;
-                if (info == home) continue;
-                if (current?.Info == info) continue;
-                if (IsTradeMapBlocked(info)) continue;
+                repairMaps = BotPerception.AllRepairMaps();
 
-                int rank;
+                BotLog.Warn(Profile.Seq, string.Format(
+                    "修理：全服没有 {0} 类型的修理铺（共 {1} 张有修理页的地图），退化到任意修理铺",
+                    BotText.Item(type), repairMaps.Count));
+            }
 
-                if (direct.Contains(info.Index)) rank = 0;
-                else if (BotPerception.TryFindTwoHopRoute(current?.Info ?? home, info.Index, out _, _player.Level, GoldAmount())) rank = 1;
-                else rank = 2;
+            // 方案 C（2026-11-29）：**拉黑表不能兜死**。
+            // 「走不到 NPC」会把城拉黑 5 分钟，几个城全被拉黑后这里直接返回 null →
+            // 这一趟彻底修不上 → 装备一路掉到 0 → 引擎判定已损坏、永久修不了
+            //（现场 T1 队长 月下客：钢手镯/金戒指/古铜戒指/皮鞋 全是 0/14）。
+            // 所以：先按正常规则挑（跳过拉黑），挑不到就**忽略拉黑再挑一次**。
+            MapInfo Pick(bool ignoreBlocked)
+            {
+                MapInfo found = null;
+                int foundRank = int.MaxValue;
+                int foundDist = int.MaxValue;
 
-                int dist = Math.Abs(info.Index - (current?.Info?.Index ?? home?.Index ?? 0));
+                foreach (MapInfo info in repairMaps)
+                {
+                    if (info == null) continue;
+                    if (info == home) continue;
+                    if (current?.Info == info) continue;
+                    if (!ignoreBlocked && IsRepairMapBlocked(info)) continue;
 
-                if (rank > bestRank) continue;
-                if (rank == bestRank && dist >= bestDist) continue;
+                    int rank;
 
-                bestRank = rank;
-                bestDist = dist;
-                best = info;
+                    if (direct.Contains(info.Index)) rank = 0;
+                    else if (BotPerception.TryFindTwoHopRoute(current?.Info ?? home, info.Index, out _, _player.Level, GoldAmount())) rank = 1;
+                    else rank = 2;
+
+                    int dist = Math.Abs(info.Index - (current?.Info?.Index ?? home?.Index ?? 0));
+
+                    if (rank > foundRank) continue;
+                    if (rank == foundRank && dist >= foundDist) continue;
+
+                    foundRank = rank;
+                    foundDist = dist;
+                    found = info;
+                }
+
+                return found;
+            }
+
+            best = Pick(false);
+
+            if (best == null)
+            {
+                best = Pick(true);
+
+                if (best != null)
+                    BotLog.Warn(Profile.Seq, string.Format(
+                        "修理：所有修理铺都在拉黑期，忽略拉黑强制去 {0} 再试一次", best.Description));
             }
 
             return best;
+        }
+
+        /// <summary>
+        /// 修理目的地的独立退避表（P29，2026-11-28）。
+        /// <para>
+        /// 原来修理和卖货共用 `_tradeMapBlockedUntil` —— 假人在洞穴卖货失败把城拉黑 5 分钟，
+        /// **修理也去不了那座城**（哪怕它有全套修理铺）→ 日志 `没有任何地图收 手镯/护甲/项链`
+        /// 一晚上 408 次、装备 0% 修不上。
+        /// 修理是刚需（装备 0% 等于没穿），不该被卖货的失败牵连。
+        /// </para>
+        /// </summary>
+        private readonly Dictionary<int, DateTime> _repairMapBlockedUntil = new Dictionary<int, DateTime>();
+
+        private bool IsRepairMapBlocked(MapInfo map)
+        {
+            if (map == null) return false;
+            if (!_repairMapBlockedUntil.TryGetValue(map.Index, out DateTime until)) return false;
+
+            return SEnvir.Now < until;
+        }
+
+        private void BlacklistRepairMap(MapInfo map)
+        {
+            if (map == null) return;
+
+            _repairMapBlockedUntil[map.Index] = SEnvir.Now.AddMinutes(5);
+
+            BotLog.Warn(Profile.Seq, string.Format("{0} 的修理铺去不了，5 分钟内不再选它当修理目的地",
+                map.Description));
         }
 
         /// <summary>这张图是不是刚被判定「走不到商人 / 去不了」，还在退避期内。</summary>
@@ -7818,7 +9005,8 @@ namespace Server.Bots
 
                     // 规划不出来 = 这张图根本去不了（等级/道具限制）。把它也拉黑，
                     // 否则下一次 ResolveTradeDestination 还会挑中它，变成「规划失败 → 20 秒后又规划失败」。
-                    BlacklistTradeMap(home);
+                    if (_tradeIsRepair) BlacklistRepairMap(home);
+                else BlacklistTradeMap(home);
 
                     FinishTrade(string.Format("回 {0} 的路线规划失败，换张图卖", home.Description));
                     return;
@@ -7854,7 +9042,8 @@ namespace Server.Bots
             }
             else if (distance > 2 && SEnvir.Now > _tradeApproachSince.AddSeconds(TradeApproachStallSeconds))
             {
-                BlacklistTradeMap(home);
+                if (_tradeIsRepair) BlacklistRepairMap(home);
+                else BlacklistTradeMap(home);
 
                 // 把「卡在哪」一起打出来：只看「30 秒没能靠近一格」分不清是被人群挤在
                 // 街口、还是最后一步的相邻格永远被别人占着 —— 两者的修法完全不同。
@@ -8142,13 +9331,22 @@ namespace Server.Bots
             // **静默 return** —— 金币不变、持久不变。只发包不验结果的话，
             // 日志会误报「修了 X 件、花了 0 金币」，实际一件都没修上
             //（2026-11-14 现场：同一假人 88 秒修两次同一套、每次 0 金币）。
+            // P36③（2026-11-29）：**逐件记录**，才能算出「真修上了几件」。
+            // 原来只记总和，于是「5 件里只修上 2 件」也被报成「修了 5 件」——
+            // 现场 T1 队长 月下客 日志写 `修了 白虎齿项链、魔法手镯、钢手镯、金戒指 等 5 件`，
+            // 而 DB 里钢手镯/金戒指 仍是 0/14（引擎静默忽略 0 耐久装备）。
+            Dictionary<int, int> durabilityBeforeBySlot = new Dictionary<int, int>();
+
             int durabilityBefore = 0;
 
             foreach (CellLinkInfo link in links)
             {
                 UserItem item = _player.Equipment[link.Slot];
 
-                if (item != null) durabilityBefore += item.CurrentDurability;
+                if (item == null) continue;
+
+                durabilityBeforeBySlot[link.Slot] = item.CurrentDurability;
+                durabilityBefore += item.CurrentDurability;
             }
 
             BotActions.TryRepair(_player, links);
@@ -8156,12 +9354,29 @@ namespace Server.Bots
             long goldAfter = GoldAmount();
 
             int durabilityAfter = 0;
+            int repairedCount = 0;
+            List<string> stuckNames = new List<string>();
 
             foreach (CellLinkInfo link in links)
             {
                 UserItem item = _player.Equipment[link.Slot];
 
-                if (item != null) durabilityAfter += item.CurrentDurability;
+                if (item == null) continue;
+
+                durabilityAfter += item.CurrentDurability;
+
+                int before = durabilityBeforeBySlot.TryGetValue(link.Slot, out int recorded) ? recorded : 0;
+
+                if (item.CurrentDurability > before)
+                {
+                    repairedCount++;
+                }
+                else if (item.CurrentDurability < item.MaxDurability)
+                {
+                    // 发了修理包但耐久没变 = 引擎拒绝（多为 0 耐久已损坏 / 类型不匹配）
+                    stuckNames.Add(string.Format("{0}({1}/{2})",
+                        item.Info?.ItemName ?? "?", item.CurrentDurability, item.MaxDurability));
+                }
             }
 
             // 验结果：金币减少（扣了钱）**或**持久增加（修上了），才算真修了；
@@ -8180,10 +9395,18 @@ namespace Server.Bots
                 return;
             }
 
+            // P36③：部分没修上要告警，不能报假数。
+            if (stuckNames.Count > 0)
+            {
+                BotLog.Warn(Profile.Seq, string.Format(
+                    "修理：{0} 件里只修上 {1} 件，{2} 件被引擎拒绝（多为 0 耐久已损坏 / 类型不匹配）：{3}",
+                    links.Count, repairedCount, stuckNames.Count, string.Join("、", stuckNames)));
+            }
+
             // 日志要写清**修的是哪几件**：只写「修了 1 件装备」分不清修的是武器还是衣服，
             // 而「衣服到底修没修上」正是这一轮要验证的东西（三家铺子各收一类，很容易修错家）。
             FinishTrade(repaired
-                ? string.Format("修了 {0}，花了 {1} 金币", RepairNames(links), goldBefore - goldAfter)
+                ? string.Format("修了 {0}/{1} 件，花了 {2} 金币", repairedCount, links.Count, goldBefore - goldAfter)
                 : string.Format("修理未生效（{0}，金币 {1}→{2}，持久 {3}→{4}，服务端静默拒绝）",
                     RepairNames(links), goldBefore, goldAfter, durabilityBefore, durabilityAfter),
                 repaired);
@@ -8225,7 +9448,7 @@ namespace Server.Bots
         }
 
         /// <summary>当前身上还需要修的下一类装备（耐久≤15% 的类任取一类；修过的耐久已恢复，自然不再命中）。</summary>
-        private ItemType NextRepairType()
+        private ItemType NextRepairType(HashSet<ItemType> exclude = null)
         {
             foreach (UserItem item in _player.Equipment)
             {
@@ -8234,7 +9457,12 @@ namespace Server.Bots
                 if (!item.Info.CanRepair) continue;
                 if (item.MaxDurability <= 0) continue;
 
-                if (!BotItemRules.NeedsRepair(item.CurrentDurability, item.MaxDurability, RepairDurabilityPercent)) continue;
+                int repairPercent = _repairAllEquipment ? 100 : RepairDurabilityPercent;
+
+                if (!BotItemRules.NeedsRepair(item.CurrentDurability, item.MaxDurability, repairPercent)) continue;
+
+                // P26（2026-11-28）：跳过「本次集合已经试过」的类型，避免三轮都卡在同一类。
+                if (exclude != null && exclude.Contains(item.Info.ItemType)) continue;
 
                 return item.Info.ItemType;
             }
@@ -8377,16 +9605,116 @@ namespace Server.Bots
         {
             if (town == null) return _player.CurrentLocation;
 
+            // D-17（2026-11-27 实测）：**目标点必须稳定，不能每帧换**。
+            // 现场 刀锋雪：12:20 连续 4 条 `AUTO PATH STARTED` 的终点分别是
+            // (177,175) → (178,175) → (179,175) → (176,176)，位置几乎不动。
+            // 原因：D-14 取「最近 8 个点里按 seq 取一个」，而玩家每挪一格，「最近 8 个」的集合就变，
+            // 选中的点跟着跳 → 每帧重算路径 → 永远走不到。
+            // 处理：缓存本次要去的安全点，只有「已到达 / 换图 / 超时 60 秒」才重算。
+            if (_townPointCache != default
+                && _townPointMapIndex == town.Index
+                && SEnvir.Now - _townPointAt < TimeSpan.FromSeconds(60)
+                && BotNavigator.Distance(_player.CurrentLocation, _townPointCache) > 1)
+            {
+                // P2（2026-11-27 实测）：**位置 20 秒没动就换点**。
+                // 现场 风起时：已走 263 秒停在 (172,177)，距终点 2 格，引擎的「停滞计数」还是 0
+                //（它认为路径在推进）→ 永远不放弃 → 队员进不了安全区。
+                if (_player.CurrentLocation != _townPointLastPos)
+                {
+                    _townPointLastPos = _player.CurrentLocation;
+                    _townPointStallAt = SEnvir.Now;
+                }
+                else if (_townPointStallAt != default
+                         && SEnvir.Now - _townPointStallAt > TimeSpan.FromSeconds(20))
+                {
+                    // 把这个点拉黑，重算下一个候选。
+                    _townPointBlocked = _townPointCache;
+                    _townPointCache = default;
+                    _townPointStallAt = default;
+                    _townPointAt = default;
+
+                    BotLog.Info(Profile.Seq, string.Format(
+                        "安全点 20 秒走不到（{0},{1}），换一个", _townPointBlocked.X, _townPointBlocked.Y));
+                }
+                else if (_townPointStallAt == default)
+                {
+                    _townPointStallAt = SEnvir.Now;
+                }
+
+                if (_townPointCache != default)
+                    return _townPointCache;
+            }
+            else if (BotNavigator.Distance(_player.CurrentLocation, _townPointCache) <= 1)
+            {
+                // 到了：解除一切拉黑，下次重新按 seq 分配。
+                _townPointBlocked = default;
+                _townPointCache = default;
+                _townPointStallAt = default;
+            }
+
+
+            // 2026-11-26（用户定案 A′）：**遍历所有 SafeZoneInfo，取全局最近点**。
+            // 原来「第一个匹配的 zone 就返回」——潘夜岛有多个安全区，取到离当前位置 122 格的那个，
+            // `TryStepTowards` 永远 Busy（日志：`城镇脱战受阻：安全点 156,226，距离 122 格`）。
+            //
+            // D-14（2026-11-27 实测）：**不能所有人都取「最近那一个点」**。
+            // 现场 T1：队长落日 (184,183) 要去 (182,181)，而队员雷光咒就停在 (183,182) 也在去 (182,181)
+            // → `AUTO PATH FAIL：前方 (183,182) 被活物占了 15 秒` → 每 15 秒重试一次，整队不动。
+            // 7 个人挤在一小片，各自算出来的「最近点」是同一格，必然互相堵死。
+            // 现在取**最近 8 个点**，按 `seq % 8` 各取一个 —— 同队/同片的人自然分散开。
+            const int CandidateCount = 8;
+
+            Point[] best = new Point[CandidateCount];
+            int[] bestDistance = new int[CandidateCount];
+            int found = 0;
+
             foreach (SafeZoneInfo zone in SEnvir.SafeZoneInfoList.Binding)
             {
                 if (zone?.BindRegion?.Map != town) continue;
 
                 // ValidBindPoints 是引擎挑过的「能站的格子」，比 PointList 更保险。
-                if (zone.ValidBindPoints != null && zone.ValidBindPoints.Count > 0)
-                    return zone.ValidBindPoints[SEnvir.Random.Next(zone.ValidBindPoints.Count)];
+                List<Point> points = zone.ValidBindPoints != null && zone.ValidBindPoints.Count > 0
+                    ? zone.ValidBindPoints
+                    : zone.BindRegion?.PointList;
 
-                if (zone.BindRegion.PointList != null && zone.BindRegion.PointList.Count > 0)
-                    return zone.BindRegion.PointList[SEnvir.Random.Next(zone.BindRegion.PointList.Count)];
+                if (points == null || points.Count == 0) continue;
+
+                for (int i = 0; i < points.Count; i++)
+                {
+                    int distance = BotNavigator.Distance(_player.CurrentLocation, points[i]);
+
+                    // P2：上次 20 秒走不到的点直接跳过（可能被别的假人长期占着）。
+                    if (_townPointBlocked != default && points[i] == _townPointBlocked) continue;
+
+                    // 插入到「最近的 N 个」里（N=8，插入排序足够快）。
+                    if (found == CandidateCount && distance >= bestDistance[CandidateCount - 1]) continue;
+
+                    int slot = found < CandidateCount ? found : CandidateCount - 1;
+
+                    while (slot > 0 && bestDistance[slot - 1] > distance)
+                    {
+                        bestDistance[slot] = bestDistance[slot - 1];
+                        best[slot] = best[slot - 1];
+                        slot--;
+                    }
+
+                    bestDistance[slot] = distance;
+                    best[slot] = points[i];
+
+                    if (found < CandidateCount) found++;
+                }
+            }
+
+            if (found > 0)
+            {
+                // 同一个人的偏移固定（seq 不变），不会每帧跳点。
+                Point chosen = best[Profile.Seq % found];
+
+                _townPointCache = chosen;
+                _townPointMapIndex = town.Index;
+                _townPointAt = SEnvir.Now;
+
+                return chosen;
             }
 
             Map map = SEnvir.GetMap(town);
@@ -8411,6 +9739,36 @@ namespace Server.Bots
         /// 在当前地图的刷怪区里挑一个「走得到」的点。
         /// P0 只做同图：跨图要靠 AutoPathService，而它被 MapInfo.CanAutoPath 卡着（本库几乎全关）。
         /// </summary>
+        /// <summary>
+        /// 刷怪点落定后的统一收尾（P46，2026-11-29 抽出）。
+        /// <para>
+        /// 原来是内联在 `TryPickHuntPoint` 的选点循环里；P46② 新增「以怪为中心选点」也要走同一套
+        /// 重置（进展基线、赶路计时、绕圈窗口、各种节流），所以抽成方法避免两处不一致。
+        /// </para>
+        /// </summary>
+        private void CommitHuntPoint(Point chosen)
+        {
+            _huntPoint = chosen;
+            _lastHuntPoint = chosen;
+
+            // D7：新刷怪点落定，以当前到点距离作为「最小距离」基线并刷新进展计时，
+            // 否则基线默认 0，第一帧量距永远 ≥ 0 会被误判「无进展」立刻触发脱困。
+            _huntPointBestDistance = BotNavigator.Distance(_player.CurrentLocation, chosen);
+
+            MarkHuntProgress();
+
+            // 赶路总时限（2026-11-17）：选点落定 = 出发时刻，到达/击杀/换点时清零。
+            _huntStartTime = SEnvir.Now;
+            _stuckCount = 0;
+            _blockedCount = 0;
+            _trail.Clear();          // 换了刷怪点 = 重新起算「绕圈」窗口
+            _nextAvoidStepTime = default;
+            _nextPoisonCheckTime = default;
+            _nextSummonCheckTime = default;   // 3-4 召唤：新战斗立即可补召，不等节流
+            _nextKiteTime = default;
+            _kiteStartTime = default;
+        }
+
         private bool TryPickHuntPoint(bool ignoreCapacity = false)
         {
             Map map = _player.CurrentMap;
@@ -8573,6 +9931,55 @@ namespace Server.Bots
             // 有怪的一组优先。全都没怪时保持原顺序（总比不动好）。
             List<Point> monsterPoints = BotPerception.CollectMonsterPoints(map);
 
+            // P46①（2026-11-29 实测）：**本图一只怪都看不到就别盲选**。
+            // 刚跨图进图 / 怪还没激活时 `CollectMonsterPoints` 返回空，
+            // 原来会直接跳过预筛盲选一个点 → 到达后才发现「30 格内 0 只、全图 708 只」
+            // → 换点 → 再盲选，全服 95 次/分钟的空点循环就是这么来的。
+            if (monsterPoints.Count == 0)
+            {
+                if (SEnvir.Now >= _nextHuntPickAllowed)
+                {
+                    _nextHuntPickAllowed = SEnvir.Now.AddSeconds(2);
+
+                    // 同时压住跨图冷却：否则上层看到「选点失败」立刻 TryTravelToHuntMap，
+                    // 刚进图（怪还没激活）就被判「本图没怪」→ 马上换图 → 新图又空 → 反复跨图。
+                    _travelCooldown = SEnvir.Now.AddSeconds(10);
+
+                    return HuntPickFailed("本图暂时看不到怪，2 秒后重试");
+                }
+
+                return false;
+            }
+
+            // P46②（2026-11-29 实测）：**以怪为中心选点**。
+            // 原逻辑从「刷怪区的点」里挑，再按距离截断 40 个 —— 假人附近那片没怪时，
+            // 远处有怪的点根本进不了候选，于是永远在空点之间打转。
+            // 现在直接拿最近的 20 只怪当候选，保证「走到就有怪」。
+            {
+                List<Point> nearMonsters = monsterPoints
+                    .OrderBy(point => BotNavigator.Distance(origin, point))
+                    .Take(20)
+                    .ToList();
+
+                HashSet<Point> monsterBatch = new HashSet<Point>();
+
+                foreach (Point monsterPoint in nearMonsters)
+                {
+                    if (IsBadHuntPoint(monsterPoint)) continue;
+                    if (IsNearRecentFailedHuntPoint(monsterPoint)) continue;
+
+                    monsterBatch.Add(monsterPoint);
+                }
+
+                if (monsterBatch.Count > 0
+                    && BotNavigator.TryGetNextStepToAny(_player, monsterBatch, out _, out Point monsterPick))
+                {
+                    CommitHuntPoint(monsterPick);
+
+                    return true;
+                }
+            }
+
             if (monsterPoints.Count > 0 && nearest.Count > 1)
             {
                 List<Point> alive = new List<Point>(nearest.Count);
@@ -8613,6 +10020,7 @@ namespace Server.Bots
                     // 刚因为「绕圈走不到」被拉黑的点，3 分钟内不再选 ——
                     // 否则按距离排序会把它原样选回来，形成「弃点 → 重选同一点 → 再绕圈」的死循环。
                     if (IsBadHuntPoint(candidate)) continue;
+                    if (IsNearRecentFailedHuntPoint(candidate)) continue;
 
                     batch.Add(candidate);
                 }
@@ -8621,21 +10029,7 @@ namespace Server.Bots
 
                 if (!BotNavigator.TryGetNextStepToAny(_player, batch, out _, out Point chosen)) continue;
 
-                _huntPoint = chosen;
-                // D7：新刷怪点落定，以当前到点距离作为「最小距离」基线并刷新进展计时，
-                // 否则基线默认 0，第一帧量距永远 ≥ 0 会被误判「无进展」立刻触发脱困。
-                _huntPointBestDistance = BotNavigator.Distance(_player.CurrentLocation, chosen);
-                MarkHuntProgress();
-                // 赶路总时限（2026-11-17）：选点落定 = 出发时刻，到达/击杀/换点时清零。
-                _huntStartTime = SEnvir.Now;
-                _stuckCount = 0;
-                _blockedCount = 0;
-                _trail.Clear();          // 换了刷怪点 = 重新起算「绕圈」窗口
-                _nextAvoidStepTime = default;
-                _nextPoisonCheckTime = default;
-                _nextSummonCheckTime = default;   // 3-4 召唤：新战斗立即可补召，不等节流
-                _nextKiteTime = default;
-                _kiteStartTime = default;
+                CommitHuntPoint(chosen);
 
                 return true;
             }
@@ -8892,6 +10286,17 @@ namespace Server.Bots
         /// 刷怪点是否在「近期走不到」的**跨假人共享**黑名单里（<see cref="TryPickHuntPoint"/> 选点时调用）。
         /// 标记见 <see cref="BotBadHuntPoints"/>：同图任何假人确认过的不可达点，本假人也不再选。
         /// </summary>
+        /// <summary>
+        /// 这个点是不是「刚超时那片区域」（P47）：60 秒内、距上次超时点 ≤ 15 格 → 跳过。
+        /// </summary>
+        private bool IsNearRecentFailedHuntPoint(Point point)
+        {
+            if (_lastFailedHuntPoint == default) return false;
+            if (SEnvir.Now - _lastFailedHuntAt > TimeSpan.FromSeconds(60)) return false;
+
+            return BotNavigator.Distance(point, _lastFailedHuntPoint) <= 15;
+        }
+
         private bool IsBadHuntPoint(Point point)
         {
             int mapIndex = _player.CurrentMap?.Info?.Index ?? 0;
@@ -9058,8 +10463,80 @@ namespace Server.Bots
 
         private void EnterState(BotState state, string detail, TimeSpan duration)
         {
+            // 组队协同（P0，2026-11-25）：**队员不允许自主跨图 / 传送 / 卖货** ——
+            // 这三件事都会把队伍拆散（一个人换图，另外五个还在原地打怪）。
+            // 例外：① 队长正在做同一件事（全队一起回城卖货）；② 背包已满（不卖就没法继续捡）；
+            // ③ **跟着队长过图**（目标图就是队长当前所在的图，见 ProcessTeamFollow）。
+            // 2026-11-27 修复：**集合阶段（`!Assembled`）的 Trade / Restock 是 BotTeamFlow（组队专用流程）
+            // 主动安排的，必须放行**。
+            // 现场：队员刚「一键回收」完，背包是空的 → `IsTeamForbiddenState(Trade)` 判
+            // 「背包有空位 → 禁止自主卖货」返回 true → 守卫把 Trade 改成 `GoHunt` →
+            // **修理永远进不去** → 每个假人都刷 `集合：修理超时（3 分钟）`（17:43 一次 5 个）。
+            bool assemblingPhase = Team == null || !Team.Assembled;
+
+            if (!assemblingPhase && IsTeamFollower && IsTeamForbiddenState(state))
+            {
+                BotBrain leaderBrain = Team.Leader;
+                PlayerObject leaderPlayer = leaderBrain?.Player;
+
+                // A（2026-11-26 用户定案）：**队员只要 `_travelMap != null` 就放行 Travel/Teleport**。
+                //
+                // 原来要求 `_travelMap == 队长当前图 或 == DestinationMap` —— 实测不通过 →
+                // `Teleport` 被改成 `GoHunt` → 多跳传送没启动、AutoPath 没设 → **队员原地不动**
+                //（现场统计 971 次「最后分支=多跳传送」但状态是 Idle/GoHunt）。
+                //
+                // 队员的 `_travelMap` 只由 `ProcessTeamFollow` 设置（已经过一层控制），
+                // 这里不需要再校验目标图 —— 多校验一次反而把它拦死了。
+                // P11（2026-11-27 实测）：**队伍有目标图时，队员的 Travel/Teleport 一律放行**。
+                // 现场（40 分钟 25 次）：`队员不自主跨图｜_travelMap=null 队长图=石刻墓穴1层 目标图=石刻墓穴2层`。
+                // P10-2 让 D-9 在「队长同图」时清 `_travelMap`（防止越过队长），但清完之后
+                // `ProcessIdle` / `TrackStuck` / `TrackNoProgress` / `MaybeRotateMap` 的换图机制
+                // 仍会尝试 `EnterState(Travel)` → 这里判 `_travelMap == null` → 改成 `GoHunt` → 队员原地发呆。
+                //
+                // 队员**本来就不可能**自主跨图：`TryTravelToHuntMap（尝试跨图去刷怪图）` 里已有硬闸
+                //（`forcedMap == null && Team != null → return false`）。所以队员身上的 Travel
+                // 只可能是跟随行为，拦下来只有坏处。真正的跟随目标由 `ProcessTeamFollow` 每帧重设。
+                bool followMove = (state == BotState.Travel || state == BotState.Teleport)
+                                  && (_travelMap != null || Team?.DestinationMap != null);
+
+                if (!followMove && (leaderBrain == null || leaderBrain.State != state))
+                {
+                    if (SEnvir.Now >= _nextFollowLog)
+                    {
+                        _nextFollowLog = SEnvir.Now.AddSeconds(30);
+
+                        // B（2026-11-26 诊断）：把判定分项都打出来，万一还有别的路径能一次定位。
+                        BotLog.Info(Profile.Seq, string.Format(
+                            "队员不自主{0}（队长在 {1}）｜_travelMap={2} 队长图={3} 目标图={4}",
+                            StateName(state),
+                            leaderBrain == null ? "-" : StateName(leaderBrain.State),
+                            _travelMap?.Description ?? "null",
+                            leaderPlayer?.CurrentMap?.Info?.Description ?? "null",
+                            Team?.DestinationMap?.Description ?? "null"));
+                    }
+
+                    state = BotState.GoHunt;
+                    detail = "队员跟随队长（禁止自主跨图/卖货）";
+                    duration = TimeSpan.FromSeconds(10);
+                }
+            }
+
             if (State != state)
             {
+                // B（2026-11-26 诊断）：**队长 Travel 被打断时记录打断者**。
+                // 现场（BOT#100）：每 15 秒「带队前往 → Idle → Travel → 又回 Idle」循环，
+                // 但日志里没有「路线走不通」，看不出是谁把 Travel 改回 Idle。
+                // 这里在状态切换点记录「从什么状态到什么状态 + detail（调用方写的动作描述）」。
+                if (State == BotState.Travel && state != BotState.Travel
+                    && Team != null && TeamRole == BotTeamRole.Leader
+                    && SEnvir.Now >= _nextTravelBreakLog)
+                {
+                    _nextTravelBreakLog = SEnvir.Now.AddSeconds(30);
+
+                    BotLog.Info(Profile.Seq, string.Format(
+                        "队长 Travel 被打断：Travel → {0}（{1}）", state, detail ?? "-"));
+                }
+
                 // 2026-11-23：**每次进入补给状态都重置卖货/基线标记**。
                 // 原来只在 FinishRestock 里复位；补给途中被打断（被怪追、死亡、状态被抢）
                 // 时 FinishRestock 不会跑，两个标记就一直卡着 →
@@ -9703,6 +11180,11 @@ namespace Server.Bots
         private bool TryPk()
         {
             if (!Options.PkEnabled) return false;
+
+            // 和平攻击模式（2026-11-25）：Peace 下服务端会拒绝所有对玩家的攻击，
+            // 这里直接短路，避免每 250ms 白扫一遍全图玩家（FindRedNameTarget 是 O(玩家数)）。
+            if (_player.AttackMode == AttackMode.Peace) return false;
+
             if (SEnvir.Now < _nextPkTime) return false;
             if (_player.Dead || _player.CurrentMap == null) return false;
 
@@ -9737,6 +11219,2558 @@ namespace Server.Bots
 
             return true;
         }
+
+        #region 组队战斗分支（2026-11-25，按角色分派）
+
+        /// <summary>
+        /// 组队战斗分支入口。
+        /// <para>
+        /// <b>为什么要单独一套</b>（用户 2026-11-25 要求）：组队和单刷的过图、攻击、补给、辅助、保护
+        /// 全都不一样 —— 单刷目标是「自己活下来」，组队目标是「队伍活下来 + 远程有输出环境」。
+        /// 在单刷状态机上打补丁只会越补越乱，所以队伍成员直接走这里。
+        /// </para>
+        /// <para>
+        /// 只接管「战斗区」的四个状态（Fight / GoHunt / Idle / Loot）；
+        /// Travel / Restock / Trade / Dead 流程复杂且通用，仍交给原状态机。
+        /// </para>
+        /// </summary>
+        private bool ProcessTeamCombat()
+        {
+            BotTeam team = Team;
+
+            if (team == null) return false;
+
+            if (State != BotState.Fight && State != BotState.GoHunt
+                && State != BotState.Idle && State != BotState.Loot) return false;
+
+            // M9（2026-11-26）：**拾取也归组队分支管**，但带归队闸门。
+            // 原来 Loot 不在接管范围 → 队员跑去捡东西，队长已经走远，捡完就掉队。
+            // 引擎的掉落搜索半径是 `LootRadius=8`，天然在经验线内；真正的风险是「离队长太远还去捡」。
+            if (State == BotState.Loot)
+            {
+                PlayerObject leaderPlayer = team.Leader?.Player;
+
+                if (leaderPlayer != null && leaderPlayer.CurrentMap == _player.CurrentMap
+                    && BotNavigator.Distance(_player.CurrentLocation, leaderPlayer.CurrentLocation)
+                       > Math.Max(5, Config.BotTeamFightRadius))
+                {
+                    EnterState(BotState.Idle, "离队长太远，先归队再捡", TimeSpan.FromSeconds(2));
+
+                    return true;
+                }
+
+                ProcessLoot();
+
+                return true;
+            }
+
+            switch (TeamRole)
+            {
+                case BotTeamRole.Leader:
+                    return ProcessTeamLeaderCombat(team);
+                case BotTeamRole.Healer:
+                    return ProcessTeamHealerCombat(team);
+                case BotTeamRole.Guard:
+                    return ProcessGuard();
+                default:
+                    return ProcessTeamDpsCombat(team);
+            }
+        }
+
+        /// <summary>
+        /// 队长（战士 / 无战士时的刺客）：拉怪 + 抗伤 + 不把远程甩下。
+        /// <para>
+        /// 拉怪节奏：走向最近的怪，一次拉 3~5 只；周围怪 &gt;8 只先退；血 &lt;30% 回队伍中间等道士奶。
+        /// </para>
+        /// </summary>
+        private bool ProcessTeamLeaderCombat(BotTeam team)
+        {
+            // C（2026-11-26 用户定案）：**队伍还没到目标图 → 不在这里选怪**。
+            // 双保险：即使有别的路径漏到组队战斗分支，也不会让队长跑去刷怪点（现场 T1 石心胆）。
+            //
+            // D-15（2026-11-27 实测）：**但途中被怪打必须还手，脱战后必须交回状态机**。
+            // 现场 T1：队长 山中樵夫 在失乐园被 食人花 打进 `Fight` → 本分支直接 `return true` →
+            // 既不还击、也不走位、也不切状态 → `State` 永远停在 Fight，
+            // 5 名队员在等「战士接敌」→ **整队 6 人静默 3 分钟零日志**。
+            //
+            // 2026-11-27：洞穴区（目标图及相邻层）**允许主动拉怪**（边清怪边走）；
+            // 只有洞穴区之外才退化成「只还击当前目标」。
+            MapInfo combatMap = _player.CurrentMap?.Info;
+
+            bool inCaveArea = team.DestinationMap != null && combatMap != null
+                              && (combatMap == team.DestinationMap
+                                  || Math.Abs(combatMap.Index - team.DestinationMap.Index) <= 1);
+
+            if (!inCaveArea)
+            {
+                MonsterObject threat = _target;
+
+                if (threat != null && !threat.Dead && threat.Node != null && threat.Visible)
+                {
+                    // 只还击「已经打到自己身上的那一只」，不另选目标、不去刷怪点。
+                    int threatDistance = BotNavigator.Distance(_player.CurrentLocation, threat.CurrentLocation);
+
+                    if (threatDistance > 1)
+                        BotNavigator.TryStepTowards(_player, threat.CurrentLocation);
+                    else if (BotSkills.TryCastAttack(_player, threat))
+                        LastMagic = BotText.Magic(BotSkills.PickAttack(_player, threat));
+                    else
+                        BotActions.TryAttack(_player, threat);
+
+                    return true;
+                }
+
+                // 没有目标 → 脱战：交回 `switch`，由 `ProcessFight` 收尾并把 Travel 接续回来。
+                return false;
+            }
+
+            // P56（2026-11-29）：**队长在中间层（目标图 ±1 但不是目标图）不主动拉新怪**。
+            //
+            // 现场 T1 队长 山中樵夫：10 分钟停在石刻墓穴1层，在 46,107 / 98,62 / 119,49
+            // 三个点之间反复「去刷怪点 → 超时 → 再选」，从来不带队上 2 层。
+            // 原因：`inCaveArea` 把「目标图 ±1」都算洞穴区 → 队长在这里一直 `PickTeamTarget` 拉怪 →
+            // 打完又选新怪 → 永远不带队。中间层只需要**边打边走**，不需要专门拉怪。
+            bool atDestination = combatMap == team.DestinationMap;
+
+            if (!atDestination)
+            {
+                MonsterObject middleThreat = _target;
+
+                if (middleThreat != null && !middleThreat.Dead && middleThreat.Node != null && middleThreat.Visible
+                    && BotNavigator.Distance(_player.CurrentLocation, middleThreat.CurrentLocation) <= 2)
+                {
+                    if (!BotSkills.TryCastAttack(_player, middleThreat))
+                        BotActions.TryAttack(_player, middleThreat);
+
+                    return true;
+                }
+
+                // 没贴身怪 → 交给中间层分段推进（走 12 格 → 停 3 秒清一轮）。
+                return ProcessTeamAdvance(team);
+            }
+
+            // M4（2026-11-26 P4）：**经验线守卫** —— 队员超出 18 格，队长不换新目标、不推进。
+            // 18 = Config.MaxViewRange，是组队经验/掉落的共享上限；19 格外的队员跟着走也拿不到经验，
+            // 还会被怪逐个截住。已经在打的目标不中断（下面照常出手），只是不再拉新怪。
+            int fightLine = Math.Max(5, Config.BotTeamFightRadius);
+
+            int farthest = team.MaxMemberDistance();
+
+            if (farthest != int.MaxValue && farthest > fightLine
+                && (_target == null || BotNavigator.Distance(_player.CurrentLocation, _target.CurrentLocation) > 1))
+            {
+                if (State != BotState.Idle)
+                    EnterState(BotState.Idle, string.Format("队员在经验线外（>{0} 格），等其进线", fightLine),
+                        TimeSpan.FromSeconds(2));
+
+                return true;
+            }
+
+            // 血线告急：退回队伍保护圈（不烧卷，等道士治疗）。
+            if (BotPerception.HealthPercent(_player) < 30)
+            {
+                if (TryTeamRetreat(team, 2)) return true;
+            }
+
+            // 怪太多（>8 只）：不硬扛，先退。
+            if (BotPerception.CountMonstersAround(_player, 3) > 8)
+            {
+                if (TryTeamRetreat(team, 3)) return true;
+            }
+
+            MonsterObject target = PickTeamTarget(team, HuntRadius);
+
+            if (target == null)
+            {
+                // 脱战：清掉集火信号（远程下一场要重新等战士出手）。
+                team.ResetCombat();
+
+                // M6.2（2026-11-26 P4）：**分段清怪推进** —— 锚点周围清空才前进一小段。
+                return ProcessTeamAdvance(team);
+            }
+
+            // 有目标：刷新「最后一次看到目标」的时间。
+            _lastTeamTargetTime = SEnvir.Now;
+
+            int distance = BotNavigator.Distance(_player.CurrentLocation, target.CurrentLocation);
+
+            // 队伍集火用：队长把当前目标挂到 _target，队员优先打同一只。
+            // 走 SetTarget 而不是直接赋值 —— 它负责认领（BotClaims）与旧目标释放。
+            if (!ReferenceEquals(_target, target)) SetTarget(target);
+
+            // 集火信号（2026-11-25 v2）：全队只打战士锁定的这一只。
+            team.SetFocus(target);
+
+            // P54（2026-11-29 实测）：**先判距离，再决定状态**。
+            //
+            // 现场 刀锋雪（BOT#07，T1 队长）：目标在 11~12 格（`PickTeamTarget` 搜索半径 12）时
+            //   `GoHunt → Fight：队伍接敌` 与 `Fight → GoHunt：目标太远，走过去` **每 0.25 秒成对出现**，
+            //   走位指令互相覆盖 → 位置从 35,29 跑到 78,44，离刷怪点越来越远（用户「原地反复往返跑」）。
+            // 原因：原来这里**无条件**先切 Fight，紧接着 `distance > 10` 又切 GoHunt —— 每帧两次 EnterState。
+            // 现在把 Fight 切换挪到追怪分支之后，距离决定状态，只切一次。
+
+            // 追怪上限 10 格：超过就回队伍，不能把远程甩在身后。
+            //
+            // M15（2026-11-26 自查）：原来这里只 `EnterState(GoHunt)` + `return true`，**不走也不打**。
+            // `PickTeamTarget` 的搜索半径是 12，目标落在 11~12 格时：
+            // 下一帧又选中同一只 → 又切 GoHunt → 队长永远停在 11~12 格（现场「站着不动」）。
+            // 现在改成「朝目标走一步」，走不动 3 次才放弃目标。
+            if (distance > 10)
+            {
+                if (!ReferenceEquals(_teamChaseTarget, target))
+                {
+                    _teamChaseTarget = target;
+                    _teamChaseBlocked = 0;
+                }
+
+                BotMoveResult chase = BotNavigator.TryStepTowards(_player, target.CurrentLocation);
+
+                if (chase == BotMoveResult.Moved || chase == BotMoveResult.Busy)
+                {
+                    if (State != BotState.GoHunt)
+                        EnterState(BotState.GoHunt, "目标太远，走过去", TimeSpan.FromSeconds(10));
+
+                    return true;
+                }
+
+                _teamChaseBlocked++;
+
+                if (_teamChaseBlocked < 3) return true;
+
+                // 连续 3 次走不动：放弃这只（交给 §5.3 分段推进 / 下一个目标）。
+                BotLog.Debug(Profile.Seq, "队长追怪走不动 3 次，放弃目标：" + target.Name);
+
+                _teamChaseTarget = null;
+                _teamChaseBlocked = 0;
+
+                SetTarget(null);
+
+                team.ResetCombat();
+
+                if (State != BotState.GoHunt)
+                    EnterState(BotState.GoHunt, "目标走不到，换点", TimeSpan.FromSeconds(10));
+
+                return true;
+            }
+
+            // 距离回到 10 格内（P54：到这里才切 Fight，不会再和 GoHunt 互相覆盖）。
+            if (State != BotState.Fight)
+                EnterState(BotState.Fight, "队伍接敌", TimeSpan.FromSeconds(30));
+
+            // 清掉追怪计数（下次再远时重新计）。
+            _teamChaseTarget = null;
+            _teamChaseBlocked = 0;
+
+            if (distance > 1)
+            {
+                BotNavigator.TryStepTowards(_player, target.CurrentLocation);
+                return true;
+            }
+
+            // 贴身：技能优先，其次平砍。
+            if (BotSkills.TryCastAttack(_player, target))
+            {
+                LastMagic = BotText.Magic(BotSkills.PickAttack(_player, target));
+
+                // 战士出手 → 远程可以开火（2026-11-25 v2）。
+                team.MarkEngaged();
+
+                return true;
+            }
+
+            if (BotActions.TryAttack(_player, target))
+                team.MarkEngaged();
+
+            return true;
+        }
+
+        /// <summary>
+        /// 分段清怪推进（M6.2 / P4，2026-11-26）。
+        /// <para>
+        /// 目标图里 12 格内没有可打目标时走这里：<b>锚点周围清空 → 前进一小段 → 再清</b>，
+        /// 不许一路直冲图深处（直冲会把身后的怪连成一串，最后一个人进图就被围死）。
+        /// </para>
+        /// <para>
+        /// 与 §5.3 一致：① 队员超出经验线 → 原地等；② 连续 3 个锚点无怪 → 图内换点；
+        /// ③ 否则朝最近的未清空刷怪区前进 ≤ `BotTeamAdvanceStep` 格。
+        /// </para>
+        /// </summary>
+        private bool ProcessTeamAdvance(BotTeam team)
+        {
+            MapInfo destination = team.DestinationMap;
+            MapInfo here = _player.CurrentMap?.Info;
+
+            if (destination == null)
+            {
+                if (State == BotState.GoHunt) ProcessGoHunt(); else ProcessIdle();
+
+                return true;
+            }
+
+            // 2026-11-27：**中间层（如 1 层）不在这里推进** —— 推进由 `ProcessTeamLead` 的
+            // 「中间层分段推进」负责（走 12 格 → 停 → 清怪 → 再走），这里只管最终目标图。
+            // 也不能走 GoHunt：那会去「本图刷怪点」，把人钉在 1 层不上 2 层。
+            if (here != destination)
+            {
+                if (here != null && Math.Abs(here.Index - destination.Index) <= 1)
+                    return true;
+
+                if (State == BotState.GoHunt) ProcessGoHunt(); else ProcessIdle();
+
+                return true;
+            }
+
+            if (_advanceAnchor == default)
+                _advanceAnchor = _player.CurrentLocation;
+
+            int line = Math.Max(5, Config.BotTeamFightRadius);
+
+            // ① 队员在经验线外：原地等（与 §5.2 ② 同一判据）。
+            int farthest = team.MaxMemberDistance();
+
+            if (farthest != int.MaxValue && farthest > line)
+            {
+                if (State != BotState.Idle)
+                    EnterState(BotState.Idle, string.Format("推进等队员（>{0} 格）", line), TimeSpan.FromSeconds(2));
+
+                return true;
+            }
+
+            int clearRadius = Math.Max(2, Config.BotTeamAdvanceClearRadius);
+
+            bool anchorClear = BotPerception.CountMonstersAround(_advanceAnchor, clearRadius, _player.CurrentMap) == 0;
+
+            _advanceEmptyAnchors = anchorClear ? _advanceEmptyAnchors + 1 : 0;
+
+            // ② 连续 3 个锚点都没怪：这一片清完了，图内换点。
+            if (_advanceEmptyAnchors >= 3)
+            {
+                _advanceEmptyAnchors = 0;
+                _advanceAnchor = _player.CurrentLocation;
+
+                if (State == BotState.GoHunt) ProcessGoHunt(); else ProcessIdle();
+
+                return true;
+            }
+
+            // ③ 前进 ≤ 单步距离，到位后把锚点挪过去。
+            int step = Math.Max(2, Config.BotTeamAdvanceStep);
+
+            if (BotNavigator.Distance(_player.CurrentLocation, _advanceAnchor) >= step)
+            {
+                _advanceAnchor = _player.CurrentLocation;
+
+                return true;
+            }
+
+            Point goal = FindAdvanceGoal(destination, clearRadius);
+
+            if (goal == default)
+            {
+                if (State == BotState.GoHunt) ProcessGoHunt(); else ProcessIdle();
+
+                return true;
+            }
+
+            BotMoveResult move = BotNavigator.TryStepAvoidingLive(_player, goal)
+                ? BotMoveResult.Moved
+                : BotNavigator.TryStepTowards(_player, goal);
+
+            if (move == BotMoveResult.Moved || move == BotMoveResult.Busy)
+            {
+                _advanceBlocked = 0;
+                return true;
+            }
+
+            _advanceBlocked++;
+
+            if (_advanceBlocked >= 3)
+            {
+                _advanceBlocked = 0;
+                _advanceAnchor = _player.CurrentLocation;
+
+                BotLog.Debug(Profile.Seq, "推进走不动 3 次，图内换点");
+
+                if (State == BotState.GoHunt) ProcessGoHunt(); else ProcessIdle();
+            }
+
+            return true;
+        }
+
+        /// <summary>推进目标点：目标图里离队长最近、且不在清空半径内的刷怪区点（M6.2）。</summary>
+        private Point FindAdvanceGoal(MapInfo destination, int clearRadius)
+        {
+            Point best = default;
+            int bestDistance = int.MaxValue;
+
+            foreach (RespawnInfo respawn in SEnvir.RespawnInfoList.Binding)
+            {
+                if (respawn?.Region?.Map != destination || respawn.Monster == null) continue;
+
+                List<Point> points = respawn.Region.PointList;
+
+                if (points == null || points.Count == 0) continue;
+
+                for (int i = 0; i < points.Count; i++)
+                {
+                    Point p = points[i];
+
+                    int distance = BotNavigator.Distance(_player.CurrentLocation, p);
+
+                    if (distance <= clearRadius) continue;      // 已在清空范围里，不用再往那走
+                    if (distance >= bestDistance) continue;
+
+                    best = p;
+                    bestDistance = distance;
+                }
+            }
+
+            return best;
+        }
+
+        /// <summary>
+        /// 远程输出位（法师 / 无治疗职责时的道士）：魔法盾 + 保持 7~8 格 + 群攻判定。
+        /// </summary>
+        private bool ProcessTeamDpsCombat(BotTeam team)
+        {
+            // 法师魔法盾常驻：这是保命核心，2 秒检查一次。
+            if (_player.Class == MirClass.Wizard)
+                EnsureMagicShield();
+
+            // 被近身（脚下 3 格内 ≥2 只怪）：先脱离，不站着挨打。
+            if (BotPerception.CountMonstersAround(_player, 3) >= 2)
+            {
+                if (TryTeamRetreat(team, 4)) return true;
+            }
+
+            int mpPercent = ManaPercent();
+
+            // 蓝见底：停手等回蓝（不放空技能）。
+            if (mpPercent < 15) return true;
+
+            MonsterObject target = PickFocusTarget(team, Globals.MagicRange);
+
+            if (target == null)
+            {
+                // M10（2026-11-26）：**集火空窗兜底**。
+                // 队长 `ResetCombat()` 后 `FocusTarget == null`、`FocusSince == default` →
+                // `mayFire` 永远 false → 远程站着不动（队长在打、远程干看）。
+                // 队长已经在 Fight 且空窗超过 3 秒 → 自己找怪打；队长不在 Fight 时仍「等战士接敌」。
+                BotBrain leaderBrain = team.Leader;
+
+                bool leaderFighting = leaderBrain != null && leaderBrain.State == BotState.Fight;
+
+                if (leaderFighting
+                    && SEnvir.Now - _lastTeamTargetTime > TimeSpan.FromSeconds(3))
+                {
+                    MonsterObject self = BotPerception.FindHuntTarget(_player, Globals.MagicRange);
+
+                    if (self != null)
+                    {
+                        target = self;
+                    }
+                }
+
+                if (target == null)
+                {
+                    // 战士还没锁定目标 → 远程不主动开怪（用户定案：战士先动手）。
+                    if (State != BotState.GoHunt)
+                        EnterState(BotState.GoHunt, "等战士接敌", TimeSpan.FromSeconds(10));
+
+                    return true;
+                }
+            }
+
+            int distance = BotNavigator.Distance(_player.CurrentLocation, target.CurrentLocation);
+
+            // 开火门（2026-11-25 v2）：战士先出手 → 远程才开火；
+            // 战士锁定后 N 秒还没出手 → 自动开火兜底（防战士被围、全队干看）。
+            int engageTimeout = Math.Max(1, Config.BotTeamEngageTimeoutSeconds);
+
+            bool mayFire = team.Engaged
+                           || (team.FocusSince != default
+                               && SEnvir.Now - team.FocusSince >= TimeSpan.FromSeconds(engageTimeout));
+
+            if (!mayFire)
+            {
+                // 统计：远程等战士出手的次数（每 10 秒最多记一次，避免每帧 +1 虚高）。
+                if (SEnvir.Now >= _nextEngageWaitLog)
+                {
+                    _nextEngageWaitLog = SEnvir.Now.AddSeconds(10);
+                    team.StatEngageWaits++;
+                }
+
+                // 战士还没动手：只做站位（太远靠近、太近后退），不放技能、不主动开怪。
+                if (distance > KiteKeepMax)
+                    BotNavigator.TryStepTowards(_player, target.CurrentLocation);
+                else if (distance < 4)
+                    TryTeamRetreat(team, 5);
+
+                return true;
+            }
+
+            // 统计：3 秒兜底触发（战士一直没出手，远程自己开火）。
+            if (!team.Engaged)
+            {
+                if (SEnvir.Now >= _nextEngageFallbackLog)
+                {
+                    _nextEngageFallbackLog = SEnvir.Now.AddSeconds(10);
+                    team.StatEngageFallbacks++;
+                }
+            }
+
+            if (!ReferenceEquals(_target, target)) SetTarget(target);
+
+            if (State != BotState.Fight)
+                EnterState(BotState.Fight, "队伍接敌", TimeSpan.FromSeconds(30));
+
+            // 太远：靠近到射程内。
+            if (distance > KiteKeepMax)
+            {
+                BotNavigator.TryStepTowards(_player, target.CurrentLocation);
+                return true;
+            }
+
+            // 太近（<4 格）：后退一步，远程不贴脸。
+            if (distance < 4)
+            {
+                if (TryTeamRetreat(team, 5)) return true;
+            }
+
+            // 群攻判定（2026-11-25 v2）：看**战士周围** ≥N 只怪（怪都围着战士），不是看目标周围。
+            bool preferGroup = mpPercent >= 30 && CountMonstersAroundLeader(team) >= Math.Max(2, Config.BotTeamGroupAttackCount);
+
+            // 道士补毒（2026-11-25 用户规格）：组队分支原来不补毒，导致道士「只放火符不放毒」。
+            // TryApplyPoison 内部按需切换绿/红粉，两种都齐了会返回 false 继续往下打火符。
+            if (_player.Class == MirClass.Taoist && BotSkills.TryApplyPoison(_player, target))
+            {
+                LastMagic = BotText.Magic(MagicType.PoisonDust);
+                return true;
+            }
+
+            if (BotSkills.TryCastAttack(_player, target, preferGroup))
+            {
+                LastMagic = BotText.Magic(BotSkills.PickAttack(_player, target, preferGroup));
+
+                // 统计：对集火目标的攻击次数（日志汇总里和「开火等待」对照看协同是否生效）。
+                team.StatFocusHits++;
+
+                return true;
+            }
+
+            // 技能都在冷却 / 没蓝：站着等，不靠近（靠近等于送死）。
+            return true;
+        }
+
+        /// <summary>
+        /// 道士：治疗优先（队友 &lt;70%，&lt;40% 且会群疗就群疗），其次补召唤，最后才输出。
+        /// </summary>
+        private bool ProcessTeamHealerCombat(BotTeam team)
+        {
+            // 0. 复活（M7，2026-11-26）：优先级高于治疗 —— 少一个人比少一管血严重得多。
+            PlayerObject reviveTarget = PickReviveTarget(team);
+
+            if (reviveTarget != null
+                && BotSkills.TryResurrect(_player, reviveTarget, out string reviveNote))
+            {
+                LastDetail = string.Format("{0} → {1}", reviveNote, reviveTarget.Name);
+
+                BotLog.Info(Profile.Seq, string.Format("[TEAM-REVIVE] 目标={0} 施法=成功", reviveTarget.Name));
+
+                return true;
+            }
+
+            // 1. 治疗（最高优先级：队伍血线是道士的责任）。
+            PlayerObject healTarget = PickHealTarget(team, out bool needMass);
+
+            if (healTarget != null)
+            {
+                if (BotSkills.TryHeal(_player, healTarget, needMass, out string healNote))
+                {
+                    LastDetail = string.Format("{0} → {1}", healNote, healTarget.Name);
+
+                    team.StatHeals++;
+
+                    return true;
+                }
+            }
+
+            // 2. 召唤物缺失：补一只（道士的输出/抗伤一半在宝宝身上）。
+            if (TryEnsureSummon()) return true;
+
+            // 3. 站位与输出（和法师同一套：7~8 格、被近身脱离、单体为主）。
+            return ProcessTeamDpsCombat(team);
+        }
+
+        /// <summary>挑复活目标：队里正在等复活、且在自己施法范围内的尸体（M7）。</summary>
+        private PlayerObject PickReviveTarget(BotTeam team)
+        {
+            for (int i = 0; i < team.Members.Count; i++)
+            {
+                BotBrain mate = team.Members[i];
+
+                if (mate == null || ReferenceEquals(mate, this)) continue;
+                if (!mate.PendingRevive) continue;
+
+                PlayerObject corpse = mate.Player;
+
+                if (corpse == null || corpse.Node == null || !corpse.Dead) continue;
+                if (corpse.CurrentMap != _player.CurrentMap) continue;
+
+                if (BotNavigator.Distance(_player.CurrentLocation, corpse.CurrentLocation) > Globals.MagicRange)
+                    continue;
+
+                return corpse;
+            }
+
+            return null;
+        }
+
+        /// <summary>
+        /// 挑治疗目标：血线最低者，同血线优先队长；低于 40% 且会群疗时用群疗。
+        /// </summary>
+        private PlayerObject PickHealTarget(BotTeam team, out bool needMass)
+        {
+            needMass = false;
+
+            PlayerObject best = null;
+            int bestPercent = 85;
+
+            for (int i = 0; i < team.Members.Count; i++)
+            {
+                BotBrain mate = team.Members[i];
+
+                if (mate == null) continue;
+
+                PlayerObject player = mate.Player;
+
+                if (player == null || player.Node == null || player.Dead) continue;
+
+                int percent = BotPerception.HealthPercent(player);
+
+                if (percent >= bestPercent) continue;
+
+                best = player;
+                bestPercent = percent;
+            }
+
+            if (best == null) return null;
+
+            if (bestPercent < 40 && _player.GetMagic(MagicType.MassHeal, out MagicObject _))
+                needMass = true;
+
+            return best;
+        }
+
+        /// <summary>
+        /// 远程的集火目标（2026-11-25 v2）：**只认战士锁定的那一只**。
+        /// <para>
+        /// 战士没锁定 / 目标已死 / 超出射程 → 返回 null（远程待命，不主动开怪）。
+        /// 这样全队打同一只，清怪速度比各打各的快得多。
+        /// </para>
+        /// </summary>
+        private MonsterObject PickFocusTarget(BotTeam team, int radius)
+        {
+            MonsterObject focus = team.FocusTarget;
+
+            if (focus == null || focus.Dead || focus.Node == null || !focus.Visible) return null;
+
+            if (BotNavigator.Distance(_player.CurrentLocation, focus.CurrentLocation) > radius) return null;
+
+            return focus;
+        }
+
+        /// <summary>战士周围 3 格内的怪数（群攻判据，2026-11-25 v2：怪都围着战士）。</summary>
+        private int CountMonstersAroundLeader(BotTeam team)
+        {
+            PlayerObject leader = team.Leader?.Player;
+
+            if (leader?.CurrentMap == null) return 0;
+
+            return BotPerception.CountMonstersAround(leader.CurrentLocation, 3, leader.CurrentMap);
+        }
+
+        /// <summary>队伍集火目标：优先队长正在打的那只，否则找最近的怪。</summary>
+        private MonsterObject PickTeamTarget(BotTeam team, int radius)
+        {
+            MonsterObject focus = team.Leader?._target;
+
+            if (focus != null && !focus.Dead && focus.Node != null && focus.Visible
+                && BotNavigator.Distance(_player.CurrentLocation, focus.CurrentLocation) <= radius)
+            {
+                return focus;
+            }
+
+            return BotPerception.FindHuntTarget(_player, radius);
+        }
+
+        /// <summary>
+        /// 退向队长（回队伍保护圈），<paramref name="keepDistance"/> 是「离队长还有多远就别再退」。
+        /// <para>返回 true = 本帧已经在退，调用方不要再输出。</para>
+        /// </summary>
+        private bool TryTeamRetreat(BotTeam team, int keepDistance)
+        {
+            PlayerObject leader = team.Leader?.Player;
+
+            if (leader == null || leader.Node == null) return false;
+            if (_player.CurrentMap == null || _player.CurrentMap != leader.CurrentMap) return false;
+
+            int distance = BotNavigator.Distance(_player.CurrentLocation, leader.CurrentLocation);
+
+            if (distance <= Math.Max(1, keepDistance)) return false;
+
+            // M8（2026-11-26）：**队长自己被围时，不要全员往包围圈里挤**。
+            // 原逻辑一律「朝队长走」——队长血量低 / 周围 8 只怪时，队员的撤退方向就是送死方向。
+            bool leaderInDanger = BotPerception.HealthPercent(leader) < 50
+                                  || BotPerception.CountMonstersAround(leader.CurrentLocation, 3, _player.CurrentMap) > 8;
+
+            if (!leaderInDanger)
+                return BotNavigator.TryStepTowards(_player, leader.CurrentLocation) == BotMoveResult.Moved;
+
+            // 朝「怪最少方向」退：8 方向 × 6 格取候选，怪最少优先，同怪数取离队长最近。
+            Point best = default;
+            int bestMonsters = int.MaxValue;
+            int bestToLeader = int.MaxValue;
+
+            for (int dir = 0; dir < 8; dir++)
+            {
+                double rad = dir * Math.PI / 4.0;
+
+                int x = _player.CurrentLocation.X + (int)Math.Round(Math.Cos(rad) * 6);
+                int y = _player.CurrentLocation.Y + (int)Math.Round(Math.Sin(rad) * 6);
+
+                Point candidate = new Point(x, y);
+
+                if (_player.CurrentMap.GetCell(candidate) == null) continue;
+
+                int monsters = BotPerception.CountMonstersAround(candidate, 3, _player.CurrentMap);
+                int toLeader = BotNavigator.Distance(candidate, leader.CurrentLocation);
+
+                if (monsters > bestMonsters) continue;
+                if (monsters == bestMonsters && toLeader >= bestToLeader) continue;
+
+                best = candidate;
+                bestMonsters = monsters;
+                bestToLeader = toLeader;
+            }
+
+            if (best == default) return false;
+
+            return BotNavigator.TryStepTowards(_player, best) == BotMoveResult.Moved;
+        }
+
+        /// <summary>
+        /// 队员是否需要跟着回城补给（2026-11-25）。
+        /// <para>
+        /// 判据刻意宽松：红药 &lt;20、法/道蓝药 &lt;20、背包空格 &lt;3 任意一条成立就跟。
+        /// 宁可多跑一趟，也别让队长买完药回来发现队员还在野外单挑。
+        /// </para>
+        /// </summary>
+        private bool NeedTeamRestock()
+        {
+            if (BotActions.CountPotion(_player, Stat.Health) < 20) return true;
+
+            if ((_player.Class == MirClass.Wizard || _player.Class == MirClass.Taoist)
+                && BotActions.CountPotion(_player, Stat.Mana) < 20) return true;
+
+            // M11（2026-11-26）：回城卷也是跨图的关键资源，少于 3 张就跟队长回城补。
+            // 原来看不到卷 → 队长补完出发，队员卷不够 → 跨图掉队。
+            if (BotActions.CountTownScroll(_player) < 3) return true;
+
+            return BotPerception.FreeInventorySlots(_player) < 3;
+        }
+
+        /// <summary>法师魔法盾：没有盾就补，2 秒检查一次（盾是法师唯一保命手段）。</summary>
+        private bool EnsureMagicShield()
+        {
+            if (SEnvir.Now < _nextShieldCheck) return false;
+
+            _nextShieldCheck = SEnvir.Now.AddSeconds(2);
+
+            if (_player.Buffs.Any(x => x.Type == BuffType.MagicShield || x.Type == BuffType.SuperiorMagicShield))
+                return false;
+
+            MagicType type;
+
+            if (_player.GetMagic(MagicType.SuperiorMagicShield, out MagicObject _))
+                type = MagicType.SuperiorMagicShield;
+            else if (_player.GetMagic(MagicType.MagicShield, out MagicObject _))
+                type = MagicType.MagicShield;
+            else
+                return false;
+
+            if (!_player.GetMagic(type, out MagicObject magic)) return false;
+            if (!magic.CanUseMagic() || !magic.CheckCost()) return false;
+            if (SEnvir.Now < magic.Magic.Cooldown) return false;
+            if (!_player.CanCast) return false;
+
+            _player.Magic(new C.Magic
+            {
+                Type = type,
+                Target = _player.ObjectID,
+                Location = _player.CurrentLocation,
+                Direction = _player.Direction,
+            });
+
+            return true;
+        }
+
+        /// <summary>
+        /// 道士补召唤（复用 <see cref="BotSkills.TrySummonPet"/>，10 秒节流）。
+        /// <para>
+        /// <b>为什么要判「召了到底成没成」</b>（2026-11-25 生产实测）：用户看到「宝宝没死，
+        /// 道士一直在重复召唤」。原因是召唤有 500ms 延迟、施放失败时引擎**不写冷却**，
+        /// 于是「宠物位没满 → 每 10 秒召一次 → 每次都失败」形成空放循环（白烧蓝和护身符）。
+        /// 现在隔一轮比对宠物数量：连续 3 次没涨就停 5 分钟。
+        /// </para>
+        /// </summary>
+        /// <summary>
+        /// 从背包补充弹药（护身符 / 毒药）到装备槽（P55，2026-11-29）。
+        /// <para>
+        /// 装备槽受 `StackSize` 限制，大部分库存躺在背包；槽空了不补装，
+        /// 「库存 9000 份」也会断弹（技能有动画、扣蓝、零伤害）。
+        /// </para>
+        /// <para>
+        /// 只在**道士**身上有意义（`AmmoSkills` 只返回毒/护身符两种槽），其它职业直接返回。
+        /// 节流 2 秒：`ItemMove` 会占角色动作，太频繁会打断施法。
+        /// </para>
+        /// </summary>
+        private void TryRefillAmmo()
+        {
+            if (_player.Class != MirClass.Taoist) return;
+            if (SEnvir.Now < _nextAmmoEquipTime) return;
+
+            _nextAmmoEquipTime = SEnvir.Now.AddSeconds(2);
+
+            foreach ((EquipmentSlot slot, MagicType _) in BotSkills.AmmoSkills(_player))
+            {
+                if (BotSkills.CountEquip(_player, slot) >= 100) continue;
+
+                BotActions.TryEquipAmmo(_player, slot);
+            }
+        }
+
+        private bool TryEnsureSummon()
+        {
+            if (_player.Class != MirClass.Taoist) return false;
+
+            if (SEnvir.Now < _summonBlockUntil) return false;
+            if (SEnvir.Now < _nextSummonCheckTime) return false;
+
+            // 2026-11-27 用户定案（修正）：**战斗中宝宝被杀就要补招**，补招完继续火符/攻击魔法。
+            // 召唤本身不是攻击技能（不进 `AttackSkillsOf`），所以不会被当成伤害技能选出来；
+            // 这里只负责「宠物位空了就补一只」，补完立刻回到攻击流程。
+
+            int pets = _player.Pets?.Count ?? 0;
+
+            // 上一轮召过、这一轮宠物数没涨 → 那次召唤失败。
+            if (_summonPetsAtLastTry >= 0 && pets <= _summonPetsAtLastTry)
+            {
+                _summonFailCount++;
+
+                if (_summonFailCount >= 3)
+                {
+                    _summonBlockUntil = SEnvir.Now.AddMinutes(5);
+                    _summonFailCount = 0;
+                    _summonPetsAtLastTry = -1;
+
+                    BotLog.Info(Profile.Seq, "召唤连续失败 3 次，暂停 5 分钟（宠物位可能被占/位置不允许）");
+
+                    return false;
+                }
+            }
+            else
+            {
+                _summonFailCount = 0;
+            }
+
+            _nextSummonCheckTime = SEnvir.Now.AddSeconds(10);
+
+            MagicType summoned = BotSkills.TrySummonPet(_player);
+
+            // 只有**真的发出召唤**才记宠物数：没技能（低级道士）/没符/宠物满时返回 None，
+            // 那不是「召了没成功」，不能算进失败计数（否则低级道士会被误判停召 5 分钟）。
+            _summonPetsAtLastTry = summoned != MagicType.None ? pets : -1;
+
+            return summoned != MagicType.None;
+        }
+
+        /// <summary>蓝量百分比（0~100）。</summary>
+        private int ManaPercent()
+        {
+            int max = _player.Stats[Stat.Mana];
+
+            if (max <= 0) return 0;
+
+            return (int)Math.Min(100, Math.Max(0, _player.CurrentMP * 100L / max));
+        }
+
+        #endregion
+
+        #region 组队协同（P0 跟随 / P3 护卫）
+
+        /// <summary>队员禁止自主的状态（会把队伍拆散）。</summary>
+        private bool IsTeamForbiddenState(BotState state)
+        {
+            switch (state)
+            {
+                case BotState.Travel:
+                case BotState.Teleport:
+                    return true;
+
+                case BotState.Trade:
+                    // 背包满了必须去卖，否则捡不到东西 —— 收益优先于队形。
+                    return BotPerception.FreeInventorySlots(_player) > 0;
+
+                default:
+                    return false;
+            }
+        }
+
+        private static string StateName(BotState state)
+        {
+            switch (state)
+            {
+                case BotState.Idle: return "待机";
+                case BotState.GoHunt: return "找怪";
+                case BotState.Fight: return "战斗";
+                case BotState.Loot: return "拾取";
+                case BotState.Dead: return "死亡";
+                case BotState.Restock: return "补给";
+                case BotState.Travel: return "跨图";
+                case BotState.Trade: return "卖货";
+                case BotState.Harvest: return "挖取";
+                case BotState.Teleport: return "传送";
+                case BotState.Rebirth: return "转生";
+                default: return state.ToString();
+            }
+        }
+
+        /// <summary>
+        /// 队长带队（2026-11-25 用户要求）。
+        /// <para>
+        /// <b>背景</b>：原来只在目标图（石刻墓穴 2 层）组队 —— 但单人从主城走到 2 层，
+        /// 半路必然被 1 层的怪围死，于是永远到不了，或者到了人数不够又组不起来。
+        /// 现在改成：<b>安全区组队 → 队长带队过去 → 1 层边清怪边往 2 层推</b>。
+        /// </para>
+        /// <para>
+        /// 队长只要不在 <see cref="BotTeam.DestinationMap"/> 就一直往那走（15 秒重试一次）；
+        /// 途中被怪打会切 Fight，打完由 <c>EnterState</c> 的「战斗结束接续 Travel」拉回来 ——
+        /// 所以表现就是「边打边推进」，而不是停在 1 层练级。
+        /// </para>
+        /// </summary>
+        private bool ProcessTeamLead()
+        {
+            if (!Config.BotTeamEnabled) return false;
+
+            BotTeam team = Team;
+
+            if (team == null || TeamRole != BotTeamRole.Leader) return false;
+
+            // 无进展检测（2026-11-25 v2）：某队员 N 分钟没靠近就摘掉（内部 30 秒节流）。
+            // 替代时间超时 —— 不催人，只止损。
+            team.TrackProgress();
+
+            // 集合阶段（2026-11-25 用户方案）：安全区组好队后**先等人到齐**，人齐（或超时）才带队出发。
+            // 不这样的话队长一出发，队员还在别的图/城里，就会出现「队员掉队、各自在其他地图刷怪」。
+            // 集合阶段：**队长必须原地等**，取消任何已启动的自主跨图。
+            // 生产实测（2026-11-26 09:47）：队长在组队成功前 7 秒启动了单刷跨图去「蚂蚁洞穴北部」，
+            // 组队成功后这个跨图没被取消、照跑 170 秒 → 队长人在蚂蚁洞穴，5 名队员还分散在各图。
+            // 组队专用集合流程（2026-11-27 用户定案，实现在 BotTeamFlow.cs）。
+            // **与单刷流程完全分离**：这里不再经过 ProcessIdle / ProcessSurvival 的补给分支，
+            // 避免「改组队集合」把单刷的卖货/补给逻辑一起改坏。
+            if (!team.Assembled)
+            {
+                // ① 自己还没就绪：回城 → 一键回收 → 补给 → 安全区等待
+                if (!TeamReady)
+                {
+                    if (ProcessTeamAssemble(team)) return true;
+
+                    // 没卷、需要走回队长图：交给跨图跟随（队长自己不会走到这里）。
+                    return false;
+                }
+
+                // ② 自己已就绪：等其余队员上报「补给完成 + 安全区等待」
+                if (team.AllMembersReady())
+                {
+                    team.MarkAssembled();
+
+                    BotLog.Info(Profile.Seq, string.Format(
+                        "集合完成（{0}/{1} 人补给完成并在安全区等待），带队出发",
+                        team.ReadyCount, team.Members.Count));
+                }
+                else if (SEnvir.Now >= team.AssembleDeadline)
+                {
+                    // 超时兜底：不能让一个补给失败的队员把全队钉死。
+                    team.MarkAssembled();
+
+                    BotLog.Info(Profile.Seq, string.Format(
+                        "[TEAM-ASSEMBLE] 集合超时（{0} 秒），就绪 {1}/{2} 人，先出发",
+                        Config.BotTeamAssembleTimeoutSeconds, team.ReadyCount, team.Members.Count));
+                }
+                else
+                {
+                    return true;
+                }
+            }
+
+            MapInfo destination = team.DestinationMap;
+
+            if (destination == null) return false;
+
+            // 2026-11-27 用户定案：**进入洞穴区（目标图及其相邻层）就必须等齐**。
+            // 不管 1 层还是 2 层，只要一进这种图，必须「全员同图 + 距队长 ≤18 格」才继续（边打边走）。
+            // 队员不许盲目往前冲 —— 队长没等齐之前，谁都不推进。
+            MapInfo currentMapInfo = _player.CurrentMap?.Info;
+
+            bool inDestinationArea = currentMapInfo != null && destination != null
+                && (currentMapInfo == destination
+                    || Math.Abs(currentMapInfo.Index - destination.Index) <= 1);
+
+            if (inDestinationArea)
+            {
+                // 到达目标区：清掉「去目标图」的尝试计时与失败计数。
+                team.DestinationAttemptSince = default;
+                team.StatLeadFailures = 0;
+
+                // 过图等待由本段统一处理，避免下面 §4.1 ⑤ 再用 15 格判一次（两套半径打架）。
+                team.WaitingAfterMapChange = false;
+
+                bool atFinalMap = currentMapInfo == destination;
+
+                // M6.1：**只在最终目标图「进图即停」**；中间层（1 层）不清路径，等齐后还要继续走。
+                if (atFinalMap)
+                {
+                    if (_player.AutoPath != null)
+                        AutoPathService.Instance.Cancel(_player);
+
+                    _travelMap = null;
+                    _travelPoint = default;
+                }
+
+                int arriveRadius = Math.Max(5, Config.BotTeamFightRadius);
+
+                // P5-2（2026-11-27 实测）：**超时后 120 秒内不再等**。
+                // 现场 T1：16:29:13 等齐超时放行 → 0.3 秒后又被 `Travel → Idle（等队员同图进 18 格）` 拦回，
+                // 因为超时把 `ArriveWaitSince` 清零，下一帧重新开始计时又等 180 秒 → 队长永远走不出 1 层。
+                bool arriveWaitAllowed = SEnvir.Now >= _nextArriveWaitAllowed;
+
+                if (arriveWaitAllowed && !team.AllMembersNear(arriveRadius, acceptMap: destination))
+                {
+                    // P42①（2026-11-29 实测）：**把「为什么没到齐」打出来**。
+                    // 现场 T1：队长在石刻墓穴1层干等 14 分钟，`AllMembersNear` 只返回 false、
+                    // 不留任何线索，日志里看不出是哪个队员、在哪张图、差多少格。
+                    if (SEnvir.Now >= _nextArriveWaitLog)
+                    {
+                        _nextArriveWaitLog = SEnvir.Now.AddSeconds(30);
+
+                        BotLog.Info(Profile.Seq, string.Format(
+                            "等队员未到齐（半径 {0}，终点 {1}）：{2}",
+                            arriveRadius, destination.Description,
+                            team.DescribeMembersNotNear(arriveRadius, destination)));
+                    }
+
+                    // P3（2026-11-27 实测）：**等待时必须先停住**。
+                    // 现场 T1：队长 刀锋雪 进 1 层后一路走到最深处 (151,32)（2 层入口），
+                    // 原因是这里的「被怪打 → return false」让 `State` 保持在 `Travel`，
+                    // 状态机继续跑 `ProcessTravel` → **路径照推**，而 1 层怪极密、`_target` 几乎恒非空
+                    // → 等待分支每帧都 return false → 队长实际上从没停过。
+                    // 现在：进等待先取消路径 + 清目标，然后只做「站桩还击」，一律 return true。
+                    if (_player.AutoPath != null)
+                        AutoPathService.Instance.Cancel(_player);
+
+                    _travelMap = null;
+                    _travelPoint = default;
+
+                    if (State != BotState.Idle)
+                        EnterState(BotState.Idle, string.Format("等队员同图进 {0} 格", arriveRadius),
+                            TimeSpan.FromSeconds(2));
+
+                    // 站桩还击：只打贴身的怪（≤2 格），不追、不换目标。
+                    if (_target != null && !_target.Dead && _target.Node != null
+                        && BotNavigator.Distance(_player.CurrentLocation, _target.CurrentLocation) <= 2)
+                    {
+                        if (!BotSkills.TryCastAttack(_player, _target))
+                            BotActions.TryAttack(_player, _target);
+                    }
+
+                    if (team.ArriveWaitSince == default)
+                        team.ArriveWaitSince = SEnvir.Now;
+
+                    if (SEnvir.Now - team.ArriveWaitSince
+                        > TimeSpan.FromSeconds(Math.Max(30, Config.BotTeamRegroupWaitTimeoutSeconds)))
+                    {
+                        team.ArriveWaitSince = default;
+
+                        // 宽限 120 秒：这段时间内不再拦（否则下一帧又开始等 180 秒）。
+                        _nextArriveWaitAllowed = SEnvir.Now.AddSeconds(
+                            Math.Max(30, Config.BotTeamRegroupWaitTimeoutSeconds));
+
+                        team.StatLeadFailures++;
+
+                        BotLog.Info(Profile.Seq, string.Format(
+                            "[TEAM-ARRIVE] {0} 等齐超时（{1} 秒），继续推进：{2}",
+                            currentMapInfo.Description, Config.BotTeamRegroupWaitTimeoutSeconds,
+                            team.DescribeFarthestMember()));
+
+                        // 超时 → 放行（继续往下走推进逻辑）。
+                    }
+                    else
+                    {
+                        team.SetPhase(BotTeamPhase.Assembling);
+
+                        return true;
+                    }
+                }
+                else
+                {
+                    team.ArriveWaitSince = default;
+                    _nextArriveWaitAllowed = default;
+                }
+
+                if (atFinalMap)
+                {
+                    if (team.Phase != BotTeamPhase.Fighting)
+                    {
+                        // M6（P4）：进入目标图先落锚点，后面按「清空一段 → 走一段」推进。
+                        _advanceAnchor = _player.CurrentLocation;
+                        _advanceEmptyAnchors = 0;
+                        _advanceBlocked = 0;
+
+                        team.SetPhase(BotTeamPhase.Fighting);
+
+                        BotLog.Info(Profile.Seq, "全队到达目标图，进入组队战斗（边打边走）");
+                    }
+
+                    return false;
+                }
+
+                // 中间层（如 1 层）：等齐了也进入战斗态 —— **边清怪边走**（2026-11-27 用户定案）。
+                // 不再是「闷头跑过去」：Phase=Fighting 后由下面的「中间层分段推进」按
+                // 「走 ≤12 格 → 停一下清怪 → 再走」推进，且每段都要求全队仍在 18 格内。
+                //
+                // 注意：这里**不能 return**，要继续往下走到 ⑨ 重新规划跨图（否则停在 1 层不再出发）。
+                if (team.Phase != BotTeamPhase.Fighting)
+                {
+                    _advanceAnchor = _player.CurrentLocation;
+                    _advanceEmptyAnchors = 0;
+                    _advanceBlocked = 0;
+
+                    team.SetPhase(BotTeamPhase.Fighting);
+
+                    BotLog.Info(Profile.Seq, string.Format(
+                        "全队到达 {0}，边清怪边往 {1} 推进", currentMapInfo.Description, destination.Description));
+                }
+            }
+
+            // P45（2026-11-29 实测）：**中间层「进展看门狗」**。
+            //
+            // 现场 T1 队长 铁马冰河（BOT#42）：推进 12 格 → 停 3 秒清怪 → 被红野猪吸引进 GoHunt
+            // → **在 1 层打怪 6 分钟** → 才回到 Travel 再推一段。20 分钟没走出 1 层，
+            // 队员全程停在「等战士接敌」，观感就是「全队停住」。
+            //
+            // 根因：下面那段推进逻辑被 `State == BotState.Travel` 挡住 ——
+            // 队长一旦进 GoHunt/Fight，推进就再也不执行，没有任何东西把他拉回来。
+            // 这里加一个与状态无关的看门狗：60 秒没推进满一段，强制重新走。
+            if (team.Phase == BotTeamPhase.Fighting
+                && currentMapInfo != null && destination != null
+                && currentMapInfo != destination
+                && Math.Abs(currentMapInfo.Index - destination.Index) <= 1)
+            {
+                int watchdogStep = Math.Max(2, Config.BotTeamAdvanceStep);
+
+                if (_advanceAnchorTime == default)
+                {
+                    _advanceAnchorTime = SEnvir.Now;
+
+                    if (_advanceAnchor == default) _advanceAnchor = _player.CurrentLocation;
+                }
+
+                // 走满一段 = 有进展 → 重置计时
+                if (_advanceAnchor != default
+                    && BotNavigator.Distance(_player.CurrentLocation, _advanceAnchor) >= watchdogStep)
+                {
+                    _advanceAnchor = _player.CurrentLocation;
+                    _advanceAnchorTime = SEnvir.Now;
+                }
+                else if (SEnvir.Now - _advanceAnchorTime > TimeSpan.FromSeconds(60))
+                {
+                    _advanceAnchorTime = SEnvir.Now;
+                    _nextMidAdvance = default;
+
+                    if (_player.AutoPath != null)
+                        AutoPathService.Instance.Cancel(_player);
+
+                    _nextLeadTravelTime = default;
+
+                    BotLog.Info(Profile.Seq, string.Format(
+                        "中间层：60 秒没推进（停在 {0}），强制继续走",
+                        currentMapInfo.Description));
+
+                    if (State != BotState.Travel)
+                        EnterState(BotState.Travel, "中间层：60 秒没推进，强制继续走",
+                            TimeSpan.FromSeconds(5));
+
+                    return false;
+                }
+            }
+
+            // 中间层分段推进（2026-11-27）：洞穴区里还没到最终目标图时，
+            // 走一小段（≤12 格）就停下清一轮，且每段都要求全队仍在 18 格内。
+            if (team.Phase == BotTeamPhase.Fighting
+                && currentMapInfo != null && destination != null
+                && currentMapInfo != destination
+                && Math.Abs(currentMapInfo.Index - destination.Index) <= 1
+                && State == BotState.Travel)
+            {
+                // 队员掉出经验线 → 停下等（与最终层同一判据）。
+                int midLine = Math.Max(5, Config.BotTeamFightRadius);
+                int midFarthest = team.MaxMemberDistance();
+
+                if (midFarthest != int.MaxValue && midFarthest > midLine)
+                {
+                    if (_player.AutoPath != null)
+                        AutoPathService.Instance.Cancel(_player);
+
+                    if (State != BotState.Idle)
+                        EnterState(BotState.Idle, string.Format("中间层等队员（>{0} 格）", midLine),
+                            TimeSpan.FromSeconds(2));
+
+                    return true;
+                }
+
+                int midStep = Math.Max(2, Config.BotTeamAdvanceStep);
+
+                if (_advanceAnchor == default)
+                    _advanceAnchor = _player.CurrentLocation;
+
+                // 清怪窗口：停下这 3 秒交给组队战斗分支去拉怪（这里 return false，不挡住 switch）。
+                if (SEnvir.Now < _nextMidAdvance)
+                    return false;
+
+                // 已经走了这一步的距离 → 停一下，把这一段的怪清掉。
+                if (BotNavigator.Distance(_player.CurrentLocation, _advanceAnchor) >= midStep)
+                {
+                    _advanceAnchor = _player.CurrentLocation;
+                    _nextMidAdvance = SEnvir.Now.AddSeconds(3);
+
+                    if (_player.AutoPath != null)
+                        AutoPathService.Instance.Cancel(_player);
+
+                    _nextLeadTravelTime = default;   // 清完立刻能重新规划，不等 15 秒节流
+
+                    EnterState(BotState.Idle, "中间层：清完这段再走", TimeSpan.FromSeconds(3));
+
+                    return false;
+                }
+            }
+
+            // 死亡 / 补给 / 卖货：不打断（补给完自然回到这里）。
+            if (State == BotState.Dead || State == BotState.Restock
+                || State == BotState.Trade) return false;
+
+            // P56（2026-11-29 实测）：**队长在中间层被打进 Fight 也要继续带队**。
+            //
+            // 现场 T1 队长 山中樵夫（BOT#19）：10 分钟一直停在石刻墓穴1层，
+            //   `[TEAM] 阶段=Fighting 图=石刻墓穴1层` 不变，只在自己附近一小块区域
+            //   在 `46,107 / 98,62 / 119,49` 三个点之间反复「去刷怪点 → 超时 → 再选」。
+            // 根因：原来 Fight 状态直接 return false → 落到 ProcessTeamCombat 拉怪 →
+            //   打完又选新怪 → 永远不带队。队长把「带队」忘在了打怪里。
+            // 现在：中间层（目标图 ±1 层但不是目标图）→ 强制回 Travel，让中间层推进接管。
+            // P56 修正（2026-11-29 18:05 实测）：**不能在这里硬切 Travel** ——
+            // 切完下一帧被怪打进 Fight，又切回 Travel，变成每 0.25 秒一条
+            // `Fight → Travel：中间层：打完继续带队`（5 分钟 109 次）。
+            // 改由 `ProcessTeamLeaderCombat` 在中间层「只还手、不拉新怪」+ `ProcessTeamAdvance` 推进，
+            // 再由 P45 的 60 秒看门狗兜底。
+            if (State == BotState.Fight) return false;
+
+            // M7（2026-11-26）：**队里有队员在等道士复活 → 队长停手等**，不推进、不换图。
+            // 挂在「不打断战斗」之后：队长被怪打时仍要还手，否则为了等复活把自己也搭进去。
+            if (team.HasPendingRevive())
+            {
+                if (State != BotState.Idle)
+                    EnterState(BotState.Idle, "等道士复活队友", TimeSpan.FromSeconds(2));
+
+                return true;
+            }
+
+            // P0-9 修正（2026-11-26）：**首次尝试去目标图至今 20 分钟还没到** → 记一次失败。
+            // 与 State 无关，所以队长被点名反复打断也照样计时；3 次（1 小时）→ 退化 155。
+            // 阈值 20 分钟的理由：用户定案「每过一张图都等齐」，正常队伍从失乐园到 156
+            // 要过 2~3 张图、每张图等 3~5 分钟，合计 10~15 分钟是正常的 —— 阈值太短会误判。
+            if (team.DestinationAttemptSince == default)
+            {
+                team.DestinationAttemptSince = SEnvir.Now;
+            }
+            else if (SEnvir.Now - team.DestinationAttemptSince > TimeSpan.FromMinutes(20))
+            {
+                team.DestinationAttemptSince = default;
+                team.StatLeadFailures++;
+
+                BotLog.Info(Profile.Seq, string.Format(
+                    "带队去 {0} 已 20 分钟未到达（第 {1} 次失败，3 次后退化到备选图）",
+                    destination.Description, team.StatLeadFailures));
+
+                if (team.StatLeadFailures >= 3)
+                    team.ApplyFallback();
+            }
+
+            // 过图后等齐（2026-11-26 用户定案「每次过图后都要等齐再继续」）。
+            // 队长换了一张图 → 全队必须同图且都在集合半径内，才允许继续走/开打。
+            // 生产实测：不这样做，队长一路往前冲，队员还在上一张图 → 进刷怪图后掉队必被围死，
+            // 而假人不会像人脑那样跑回去救。
+            MapInfo leaderMapNow = _player.CurrentMap?.Info;
+
+            // M3（2026-11-26）：**首次只登记，不置等待**。
+            // `LastLeaderMap` 初始为 null → 第一次进入必然「换图」→ 集合刚通过（40 格）就按 15 格
+            // 再等一轮，日志出现「过图后集合完成」但根本没换图。
+            if (leaderMapNow != null && team.LastLeaderMap == null)
+            {
+                team.LastLeaderMap = leaderMapNow;
+            }
+            else if (leaderMapNow != null && !ReferenceEquals(team.LastLeaderMap, leaderMapNow))
+            {
+                team.LastLeaderMap = leaderMapNow;
+
+                // 2026-11-27：**洞穴区（目标图及其相邻层）的等齐由上面的专用段处理**（18 格），
+                // 这里不再置 15 格的过图等待 —— 否则 18 格刚放行又被 15 格拦一次，两套半径打架。
+                bool areaMap = destination != null
+                               && (leaderMapNow == destination
+                                   || Math.Abs(leaderMapNow.Index - destination.Index) <= 1);
+
+                if (!areaMap)
+                {
+                    // 集合阶段（还没出发）不算「过图」，那时队长本来就在原地等。
+                    // A（2026-11-26 用户定案）：**不再依赖 `Assembled`** ——
+                    // 原来 `WaitingAfterMapChange = team.Assembled`，而主集合卡在「最远 31 > 30」时
+                    // `Assembled` 永远 false → 过图后等待开关永远关着 → 队长到新图直接走，队员还在上一层。
+                    team.WaitingAfterMapChange = true;
+                    team.WaitingSince = SEnvir.Now;
+                }
+            }
+
+            if (team.WaitingAfterMapChange)
+            {
+                // A（2026-11-26 用户定案）：**过图后等待用独立半径 15 格**，不复用集合半径 40。
+                // 40 时队员只要跟到入口 40 格内就算齐 → 队长继续走 → 一个人进 2 层被 18 只怪围死。
+                int waitRadius = Math.Max(3, Config.BotTeamRegroupRadius);
+
+                // M2（2026-11-26）：**acceptMap** —— 队员已经跑到终点图也算到齐。
+                // 队长走 A\* 逐图推进、在中间图等「全员同图」，队员却走传送直达 DestinationMap →
+                // 只认队长图时永远等不到，且 TrackProgress 对跨图成员清记录 → 永不摘人 → 死锁。
+                if (team.AllMembersNear(waitRadius, acceptMap: team.DestinationMap))
+                {
+                    team.WaitingAfterMapChange = false;
+
+                    BotLog.Info(Profile.Seq, string.Format(
+                        "过图后集合完成（{0} 人都在 {1} 格内），继续出发", team.Members.Count, waitRadius));
+                }
+                // M2：等待超时出口（否则一个永远到不了的队员把队长钉在中间图）。
+                else if (team.WaitingSince != default
+                         && SEnvir.Now - team.WaitingSince
+                            > TimeSpan.FromSeconds(Math.Max(30, Config.BotTeamRegroupWaitTimeoutSeconds)))
+                {
+                    team.WaitingAfterMapChange = false;
+                    team.WaitingSince = default;
+                    team.StatLeadFailures++;
+
+                    BotLog.Info(Profile.Seq, string.Format(
+                        "[TEAM-WAIT] 过图后等待超时（{0} 秒），不再等：{1}",
+                        Config.BotTeamRegroupWaitTimeoutSeconds,
+                        team.DescribeFarthestMember()));
+                }
+                else
+                {
+                    if (State != BotState.Idle)
+                        EnterState(BotState.Idle, "过图后等队友到齐", TimeSpan.FromSeconds(2));
+
+                    return true;
+                }
+            }
+
+            // 行进点名（2026-11-25 v2 / 2026-11-26 P0-7、P0-10）：最远队员超过 MarchRadius 就原地停下等。
+            // 安全图（本图怪等级远低于队员平均）例外 —— 低危图掉队不致命，不必拖慢整队。
+            //
+            // P0-7：半径必须 **大于集合半径**（35 > 25）。原来 20 < 25，集合刚完成就触发点名，
+            //       队长取消 AutoPath → 重启 → 再被打断，循环 669 次一步没走出去。
+            // P0-10：计数只在「从非等待进入等待」时 +1，等待时长按真实时间累计 ——
+            //        原来每帧 +1/+2，指标虚高 250 倍（6259 次 / 12518 秒）。
+            // A（2026-11-26 用户定案）：**快到出口时用 15 格判定**（过图前等齐）。
+            // 原来「途中」和「快到出口」都用 45 格 → 队员在 45 格内就算能进图 →
+            // 队长先进、队员还在上一张图 → 进图后又要等一次。
+            bool nearExit = State == BotState.Travel
+                            && (_player.AutoPath?.Path?.Count ?? int.MaxValue) <= 10;
+
+            int marchRadius = nearExit
+                ? Math.Max(5, Config.BotTeamRegroupRadius)
+                : Math.Max(5, Config.BotTeamMarchRadius);
+
+            int maxMemberDistance = team.MaxMemberDistance();
+
+            // **用户定案（2026-11-26）：「途中」指同图。**
+            // 过图前（集合阶段 ≤25 格）、过图后（到达判定 ≤25 格）都已经等齐，
+            // 所以途中只在**同图**时按距离判定；跨图（int.MaxValue）说明队员在赶来的路上，不算掉队。
+            //
+            // 之前没排除跨图 → 队长在 223、队员还在失乐园时永远判「掉队」→
+            // 每次启动 Travel 0.75 秒就被自己打断，循环 669 次一步没走出去。
+            // 点名等待**只在 Travel 状态生效**（2026-11-26 用户定案 A⁗）。
+            //
+            // 现场（T1 石心胆）：`13:30:40 Idle → Teleport 带队 3 跳传送到 失乐园` →
+            // `13:30:47 等掉队队员（>35 格）：小满(同图 36 格）` → `Teleport → Idle` 传送被取消 →
+            // 每 15 秒循环一次，永远传不出去。传送是**瞬移**，打断它没有任何意义
+            //（队员也追不上传送，等 6 秒纯属浪费）。
+            // A（2026-11-26 用户定案）：**取消 `IsTeamSafeMap` 例外**。
+            // 原来「本图怪等级远低于队员平均」就不等 —— 失乐园怪 5~15 级、队员 30 级 → 判安全图 →
+            // 队长一路走，队员被甩到 90 格（现场 17:37）。用户要求「每次过图都要等齐」，没有例外。
+            // D-3（2026-11-26 实测）：**点名等待要有上限**。
+            // 现场：队长每 30 秒「带队前往 → 等掉队队员（>45 格）→ Idle → 再出发」，被同一个队员钉住，
+            // 一步也走不出去。原来这里只有统计、没有出口。
+            //
+            // D-3b（2026-11-26 实测补丁）：**计时不能被「一帧回到 45 格内」清零**。
+            // 实测：队员在 45/46 格之间来回抖 → 每回到 45 就把计时清掉 → 120 秒超时永远攒不满 →
+            // 队长每 15 秒被打断一次（`锋影客(同图 46 格)` 连续刷）。
+            // 改成滞回：只有真正靠近（≤ marchRadius − 5）才清零；45~46 这种抖动保持计时。
+            int marchClearRadius = Math.Max(5, marchRadius - 5);
+
+            bool outOfRadius = maxMemberDistance != int.MaxValue && maxMemberDistance > marchRadius;
+            bool nearEnough = maxMemberDistance != int.MaxValue && maxMemberDistance <= marchClearRadius;
+
+            if (nearEnough)
+            {
+                // 真正回到队伍里：累计一次真实等待时长并清计时。
+                if (team.MarchWaitStartedAt != default)
+                {
+                    team.StatMarchWaitSeconds += Math.Max(0, (int)(SEnvir.Now - team.MarchWaitStartedAt).TotalSeconds);
+                    team.MarchWaitStartedAt = default;
+                }
+            }
+            else if (outOfRadius)
+            {
+                if (team.MarchWaitStartedAt == default)
+                {
+                    team.MarchWaitStartedAt = SEnvir.Now;
+                    team.StatMarchWaits++;
+                }
+
+                bool timedOut = SEnvir.Now - team.MarchWaitStartedAt
+                                > TimeSpan.FromSeconds(Math.Max(30, Config.BotTeamMarchWaitTimeoutSeconds));
+
+                if (timedOut)
+                {
+                    team.StatMarchWaitSeconds += Math.Max(0, (int)(SEnvir.Now - team.MarchWaitStartedAt).TotalSeconds);
+                    team.MarchWaitStartedAt = default;
+                    team.StatLeadFailures++;
+
+                    // 超时后再宽限同样时长，避免「刚不等 → 下一帧又开始等」的抖动。
+                    _nextMarchWaitAllowed = SEnvir.Now.AddSeconds(
+                        Math.Max(30, Config.BotTeamMarchWaitTimeoutSeconds));
+
+                    BotLog.Info(Profile.Seq, string.Format(
+                        "[TEAM-MARCH] 点名等待超时（{0} 秒），不再等：{1}",
+                        Config.BotTeamMarchWaitTimeoutSeconds, team.DescribeFarthestMember()));
+                }
+                else if (State == BotState.Travel && SEnvir.Now >= _nextMarchWaitAllowed)
+                {
+                    // 诊断（2026-11-26）：记下最远的是谁、在同图还是跨图 ——
+                    // 直接区分「队员在路上」和「队员卡住」两种掉队。用 Debug 避免 INFO 刷屏。
+                    BotLog.Debug(Profile.Seq, string.Format("等掉队队员（>{0} 格）：{1}",
+                        marchRadius, team.DescribeFarthestMember()));
+
+                    if (_player.AutoPath != null)
+                        AutoPathService.Instance.Cancel(_player);
+
+                    EnterState(BotState.Idle, string.Format("等掉队队员（>{0} 格）", marchRadius), TimeSpan.FromSeconds(2));
+
+                    return true;
+                }
+            }
+
+            // （点名等待的计时与累计已在上面的 D-3 块里处理，这里不再重复。）
+
+            // 已经在去目标图的路上。
+            if ((State == BotState.Travel || State == BotState.Teleport) && _travelMap == destination)
+            {
+                // P0-9（2026-11-26）：Travel **3 分钟还没到达目标图** → 记一次失败。
+                // 156 是副本图，A* 进去后路径失效（`停在 [D701]，距终点 295 格`），
+                // 队长会一直卡在 Travel 里 —— 原来的「启动失败」判据永远不触发，所以从不退化。
+                if (team.TravelStartedAt == default)
+                {
+                    team.TravelStartedAt = SEnvir.Now;
+                }
+                else if (SEnvir.Now - team.TravelStartedAt > TimeSpan.FromMinutes(3))
+                {
+                    team.TravelStartedAt = default;
+                    team.StatLeadFailures++;
+
+                    if (_player.AutoPath != null)
+                        AutoPathService.Instance.Cancel(_player);
+
+                    EnterState(BotState.Idle, "带队超时，重试或退化", TimeSpan.FromSeconds(2));
+
+                    if (team.StatLeadFailures >= 3)
+                        team.ApplyFallback();
+
+                    return true;
+                }
+
+                return false;
+            }
+
+            if (SEnvir.Now < _nextLeadTravelTime) return false;
+
+            _nextLeadTravelTime = SEnvir.Now.AddSeconds(15);
+
+            team.SetPhase(BotTeamPhase.Traveling);
+
+            bool started = TryTravelToHuntMap(destination);
+
+            // P0-9：每次成功启动 Travel 都重置计时（否则重启后立刻判超时）。
+            if (started) team.TravelStartedAt = SEnvir.Now;
+
+            // P0-3（2026-11-25）：连续 3 次出发失败 → 退化到备选图（156 → 155）。
+            // 156 是副本图，A* 进去后路径失效（`停在 [D701]，距终点 295 格`），
+            // 不退化的话队长会无限重试、队伍永远到不了目标图。
+            if (!started)
+            {
+                team.StatLeadFailures++;
+
+                // B 批（2026-11-26 用户定案）：**A\* 规划失败（图不连通）→ 立即烧卷回城重规划**。
+                // 现场：队长石心胆在潘夜岛，A* 到 156「地图图不连通」，重试 128 次一次没走出去。
+                // 回城后从绑定城（比奇城/失乐园）重新规划，那边有路。
+                if (BotActions.TryUseTownScroll(_player))
+                {
+                    BotLog.Info(Profile.Seq, string.Format(
+                        "带队去 {0} 走不通，烧卷回城重规划", destination.Description));
+
+                    _travelMap = null;
+                    _travelVia = null;
+                    _travelHops.Clear();
+
+                    EnterState(BotState.Restock, "带队失败，回城重规划", TimeSpan.FromMinutes(5));
+
+                    return true;
+                }
+
+                // B（诊断，2026-11-26）：烧卷失败要能看出原因，否则只能猜。
+                BotLog.Info(Profile.Seq, string.Format(
+                    "带队去 {0} 走不通，且烧卷未生效：卷={1} 本图可用={2} 冷却就绪={3}",
+                    destination.Description,
+                    BotActions.CountTownScroll(_player),
+                    BotActions.CanUseTownScrollHere(_player),
+                    BotActions.ItemUseCooldownReady(_player)));
+
+                if (team.StatLeadFailures >= 3)
+                    team.ApplyFallback();
+            }
+            else
+            {
+                team.StatLeadFailures = 0;
+            }
+
+            // A（2026-11-26 用户定案）：**队长无论带队成功还是失败，本帧都到此为止**。
+            // 原来 `return started`（失败返回 false）→ 本帧不再拦截 → 落到 ProcessTeamCombat →
+            // ProcessTeamLeaderCombat 的 target==null 分支 → 调 ProcessGoHunt/ProcessIdle（单刷选点）
+            // → 队长一边「带队失败」一边「去刷怪点」，两个逻辑打架（现场 T1 石心胆）。
+            return true;
+        }
+
+        /// <summary>
+        /// 组队跟随专用：**先试 A\* 能不能直接走到目标图**（2026-11-26 用户定案 B）。
+        /// <para>
+        /// 只用于 `ProcessTeamFollow` 的跨图分支，**不影响补给回城**（那边继续用回城卷，瞬移最快）。
+        /// 场景：队员在 155、队长在 156，只差一个入口 —— A\* 几步就到，
+        /// 但烧卷分支排在前面，于是 5 个队员同时烧卷回城再走回来（现场 17:39:09）。
+        /// </para>
+        /// <para>返回 true = A\* 已启动（调用方直接走 Travel）；false = 没路（调用方继续烧卷）。</para>
+        /// </summary>
+        private bool TryStartTeamDirectTravel(MapInfo target)
+        {
+            if (target == null || _player.CurrentMap?.Info == target) return false;
+
+            // P4-1：失败后 5 秒内不再试（每个候选点都是一次 A*，每帧 3 次会顶住主循环）。
+            if (SEnvir.Now < _nextTeamDirectTravelTry) return false;
+
+            MapInfo current = _player.CurrentMap?.Info;
+
+            // D-4（2026-11-26 实测）：**相邻层例外**。
+            // 155 → 156 是「同系列上下层」（地图索引相邻），实际只有一张图的距离，
+            // 但洞穴图内路径很长（常 >60 点）→ 原来被判「跨多图」直接取消 →
+            // 队员退回「回绑定城」→ 回失乐园 → 又来 155 → 无限往返（实测每 2~3 秒一轮）。
+            bool adjacentLayer = current != null && Math.Abs(target.Index - current.Index) <= 1;
+
+            // D-10（2026-11-27 提速）：**队长走 A\* 时，队员不受 60 点上限约束**。
+            // 现场：队长 失乐园 → 156 的 A\* 是 114~132 点，队长走的是 `TryTravelToHuntMap`（无上限），
+            // 队员走的却是本方法（≤60 点）→ 永远被判「跨多图」取消 → 落到「烧卷回城」→
+            // 回的还是失乐园 → 又从失乐园出发 → **队员永远在失乐园，队长已经在 156 开打**。
+            // 队员复用的就是队长那条 A\*（P2），上限必须和队长一致。
+            bool leaderWalksAstar = Team != null
+                                    && Team.LeaderDestination == target
+                                    && Team.LeaderHops.Count == 0
+                                    && Team.LeaderRouteAt != default;
+
+            // 落点：**逐个候选刷怪区尝试**，取第一个「能启动且路径可接受」的点。
+            // 原来只取第一个刷怪区的随机点：该点若在洞穴深处（穿不过入口），
+            // A* 直接失败或路径超长 → 整条分支判死，队员永远进不去目标图。
+            List<Point> candidates = new List<Point>();
+
+            foreach (RespawnInfo respawn in SEnvir.RespawnInfoList.Binding)
+            {
+                if (respawn?.Region?.Map != target) continue;
+                if (respawn.Region.PointList == null || respawn.Region.PointList.Count == 0) continue;
+
+                // 每个刷怪区取最多 3 个点，避免候选爆炸（A* 启动是有成本的）。
+                List<Point> points = respawn.Region.PointList;
+
+                for (int i = 0; i < points.Count && i < 3; i++)
+                {
+                    Point p = points[SEnvir.Random.Next(points.Count)];
+
+                    if (!candidates.Contains(p)) candidates.Add(p);
+                }
+            }
+
+            if (candidates.Count == 0)
+            {
+                Map map = SEnvir.GetMap(target);
+
+                if (map == null) return false;
+
+                candidates.Add(new Point(map.Width / 2, map.Height / 2));
+            }
+
+            for (int i = 0; i < candidates.Count; i++)
+            {
+                if (!AutoPathService.Instance.TryStart(_player, target, candidates[i])) continue;
+
+                // A（2026-11-26 用户定案）：**只走短路径**（相邻图）。
+                // 原来只要 A* 能启动就走 → 潘夜岛→失乐园（250+ 点、跨 3 张图）也被走了 A*，
+                // 用户看到的就是「集合时跑路」。60 点是「同图/相邻图」和「跨多图」的分界。
+                int pathCount = _player.AutoPath?.Path?.Count ?? 0;
+
+                // P4-1（2026-11-27 实测）：**空路径 = 这个落点不可达**，试下一个候选点。
+                // 现场 火墙术：同一毫秒内 `AUTO PATH STARTED/ENDED` 连刷 3 组（正好 3 个候选点），
+                // 位置 (173,184) 十几分钟不动 —— `TryStart` 返回 true 但 Path 为空，
+                // 旧判据 `pathCount <= 60` 把 0 也当成功 → 空路径被接受 → 引擎立即 ENDED → 每帧重来。
+                if (pathCount <= 0)
+                {
+                    AutoPathService.Instance.Cancel(_player);
+
+                    continue;
+                }
+
+                if (pathCount <= 60 || adjacentLayer || leaderWalksAstar) return true;
+
+                AutoPathService.Instance.Cancel(_player);
+            }
+
+            _nextTeamDirectTravelTry = SEnvir.Now.AddSeconds(5);
+
+            return false;
+        }
+
+        /// <summary>
+        /// 队员归队目标点的**稳定偏移**（2026-11-26 用户定案 B）。
+        /// <para>
+        /// 6 个人追同一个格必然互相挡死（现场：3 个队员坐标都是 159,194）。
+        /// 用 seq 算一个固定角度，每人偏移半径 3 格内的不同位置 ——
+        /// 用 seq 而不是随机，保证同一个人的偏移每帧一致，不会来回跳。
+        /// </para>
+        /// </summary>
+        private static Point OffsetFollowGoal(Point center, int seq, int radius)
+        {
+            if (seq <= 0 || radius <= 0) return center;
+
+            int angle = (seq * 37) % 360;
+            double rad = angle * Math.PI / 180.0;
+
+            int dx = (int)Math.Round(Math.Cos(rad) * radius);
+            int dy = (int)Math.Round(Math.Sin(rad) * radius);
+
+            return new Point(center.X + dx, center.Y + dy);
+        }
+
+        /// <summary>
+        /// 队员跟随队长（P0，2026-11-25）。
+        /// <para>
+        /// <b>同图</b>：超过 <c>BotTeamFollowDistance</c>（默认 8）开始靠拢，
+        /// 超过 <c>BotTeamRegroupDistance</c>（默认 15）不管在干什么都先归队。
+        /// </para>
+        /// <para>
+        /// <b>不同图</b>：直接出发去队长那张图（2026-11-25 用户要求「跟随队长过图」）。
+        /// 这是队员<b>唯一</b>允许自主跨图的通道，靠 <c>_teamFollowTravel</c> 在
+        /// <see cref="EnterState"/> 里放行；其余情况队员跨图/传送/卖货一律被拦。
+        /// </para>
+        /// <para>
+        /// 其余情况返回 false 让状态机照常跑 —— P0 不改战斗行为，队员照样自己找怪、自己打。
+        /// </para>
+        /// </summary>
+        private bool ProcessTeamFollow()
+        {
+            if (!Config.BotTeamEnabled) return false;
+
+            BotTeam team = Team;
+
+            if (team == null || TeamRole == BotTeamRole.Leader) return false;
+
+            PlayerObject leader = team.Leader?.Player;
+
+            if (leader == null || leader.Node == null || leader.Dead) return false;
+
+            // 死亡期间不累计「掉队时间」（2026-11-25）：死了要复活、回城、补给，
+            // 这段时间不算「跟不上队长」，否则一死就被判掉队踢出队伍。
+            if (_player.Dead)
+            {
+                _teamAwaySince = DateTime.MinValue;
+                return false;
+            }
+
+            if (_player.CurrentMap == null) return false;
+
+            // C（2026-11-26 用户定案）：**队员「20 秒没移动」诊断**。
+            // 现场（T1 炼丹客）：36 格连续 8 条不变，而 `ProcessTeamFollow` 的
+            // 「掉队 N 格，归队中：X」30 秒节流日志一条都没有 → 说明它没走到那个分支。
+            // 这里在入口处采样位置，20 秒没变就打出全部关键状态，便于定位卡在哪。
+            if (SEnvir.Now >= _followStuckCheckAt)
+            {
+                _followStuckCheckAt = SEnvir.Now.AddSeconds(20);
+
+                if (_player.CurrentLocation == _followStuckPos)
+                {
+                    PlayerObject stuckLeader = team.Leader?.Player;
+
+                    int stuckDistance = stuckLeader == null
+                        ? -1
+                        : BotNavigator.Distance(_player.CurrentLocation, stuckLeader.CurrentLocation);
+
+                    // A（2026-11-26 用户定案）：**只在真掉队时（>45 格）报**。
+                    // 原来不设阈值：队员站在队长 3~5 格内（正常站位）也被报「跟随不动」，
+                    // 10 分钟刷了 271 条，把真问题淹没了。
+                    if (stuckDistance > Math.Max(5, Config.BotTeamMarchRadius))
+                    {
+                        BotLog.Info(Profile.Seq, string.Format(
+                            "队员跟随不动：位置 {0},{1} 状态={2} 距队长={3} 格 AutoPath={4} 同图={5} 目标图={6} 最后分支={7}",
+                            _player.CurrentLocation.X, _player.CurrentLocation.Y,
+                            State, stuckDistance,
+                            _player.AutoPath != null,
+                            stuckLeader != null && stuckLeader.CurrentMap == _player.CurrentMap,
+                            team.DestinationMap?.Description ?? "-",
+                            _followBranchNote));
+                    }
+                }
+
+                _followStuckPos = _player.CurrentLocation;
+            }
+
+            // A′（2026-11-26）：**已经在多跳传送中 → 交回 switch 让 ProcessTeleport 执行**。
+            // 放在所有分支之前统一处理：否则「复用队长路线 / 多跳传送 / 直达石头」任一条都会
+            // 每帧 `return true` 把 `switch (State)` 挡死 → ProcessTeleport 永不执行 →
+            // 状态显示 Teleport 但位置不变（现场 T1：3 个队员卡在 160,148~150 二十分钟）。
+            //
+            // M5（2026-11-26 P2）：**只放行「路线一致」的传送**。
+            // 原来无条件放行 → 队长改了目标 / 退化了，队员还带着旧路线一路传到底，
+            // 分支 A ④ 的「不一致 → 取消重取」永远执行不到，全队走岔。
+            if (State == BotState.Teleport && _travelMap != null && _travelHops.Count > 0)
+            {
+                bool sameRoute = _travelHops.Count == Team.LeaderHops.Count;
+
+                for (int i = 0; sameRoute && i < _travelHops.Count; i++)
+                {
+                    if (_travelHops[i] != Team.LeaderHops[i]) sameRoute = false;
+                }
+
+                // 集合阶段队长还没有路线 → 自己的路线就是唯一路线，放行。
+                if (sameRoute || Team.LeaderHops.Count == 0) return false;
+
+                // 路线不一致：取消，回到分支 A 重新取队长路线。
+                AutoPathService.Instance.Cancel(_player);
+
+                _travelHops.Clear();
+                _travelMap = null;
+                _followBranchNote = "队长路线已变，重取";
+            }
+
+            // D-9（2026-11-27 提速）：**队员进目标图即停**（M6.1 的队员版）。
+            // 队长进图第一帧就取消 A\*（M6.1），队员没有对应逻辑 → 继续 A\* 到图内刷怪点（深处），
+            // 跑过队长 → 又要归队 → 来回折返，既慢又把队形拉散。
+            //
+            // 2026-11-27 用户定案扩展：**洞穴区（目标图及其相邻层）一律即停**。
+            // 「队员别盲目跑，跟随队长的进度」—— 队长在 1 层等齐时，队员也不许越过他往 2 层冲。
+            // P34（2026-11-29 整夜实测）：**同图归队路径不能被这里取消**。
+            // 现场 BOT#95：`Idle → Travel：归队（A* 绕墙）` → 0.25 秒后
+            // `Travel → Idle：到达目标图，归队`，每 2 秒一轮、位置一动不动；
+            // 全服 `归队（A* 绕墙）` **57618 次/9.7h**，TEAM-ARRIVE 305 次（31/h）里
+            // 200+ 次都是「同图 19 格」—— 队长等不齐（阈值 18 格）。
+            // 根因就是这里把刚启动的归队 A* 当成「队员不自主跨图」取消掉了。
+            // P49（2026-11-29 实测）：**集合阶段不能「即停」**。
+            // 现场 雷霆（BOT#25，39 级道士）卡在石刻墓穴1层转角：
+            //   `集合：A* 可直达 2 层` → EnterState(Travel) → 0.25 秒后
+            //   `Travel → Idle：到达目标图，归队`（因为 1 层与 2 层 Index 差 1，被判"已到"）
+            //   → 又 GoHunt → 又判断要集合 → 又 Travel，**5 分钟抖动 286 次**。
+            // 集合阶段队员本来就该往队长那儿走，这里拦下来只会互相取消。
+            if (_player.AutoPath != null
+                && !_travelSameMapNav
+                && team.Assembled
+                && team.DestinationMap != null
+                && _player.CurrentMap?.Info != null
+                && (_player.CurrentMap.Info == team.DestinationMap
+                    || Math.Abs(_player.CurrentMap.Info.Index - team.DestinationMap.Index) <= 1))
+            {
+                AutoPathService.Instance.Cancel(_player);
+
+                // P10-2（2026-11-27 实测）：**只有队长也在本图时才清 `_travelMap`**。
+                // 现场 BOT#27：`队员不自主跨图（队长在 待机）｜_travelMap=null 队长图=石刻墓穴1层`，1 小时 43 次。
+                // 根因：D-9 无条件清 `_travelMap` → `EnterState` 的组队守卫判
+                // `followMove = (Travel||Teleport) && _travelMap != null` = false → 改成 GoHunt →
+                // 队员原地找怪不动 → 卡在 155 → 10 分钟后被当掉队摘出。
+                // 队长不在本图（队员落后）时必须**保留** `_travelMap`，跨图跟随才放行。
+                if (team.Leader?.Player?.CurrentMap == _player.CurrentMap)
+                    _travelMap = null;
+
+                _travelPoint = default;
+                _travelVia = null;
+                _travelHops.Clear();
+
+                _followBranchNote = "到达目标图即停";
+
+                EnterState(BotState.Idle, "到达目标图，归队", TimeSpan.FromSeconds(2));
+
+                return false;
+            }
+
+            // 2026-11-27 用户定案：**法师从组队完毕开始，行军途中也保持魔法盾**。
+            // `EnsureMagicShield` 内部已有 2 秒节流 + `Buffs` 判据（盾还在就不放），
+            // 所以这里每帧调用也只会「盾消失才补一次」，不会反复放。
+            if (_player.Class == MirClass.Wizard)
+                EnsureMagicShield();
+
+            // 组队专用集合流程（2026-11-27 用户定案，见 BotTeamFlow.cs）：
+            // 回城卷回城 → 安全区 → 一键回收 → 补给 → 安全区等待上报。
+            // 返回 false 只表示「需要走回队长图」，交给下面的跨图跟随。
+            if (!team.Assembled && ProcessTeamAssemble(team)) return true;
+
+            // 集合流程把我们放进了 Trade（修理）/ Restock（补给）→ 交给状态机执行，别再做跟随动作。
+            //
+            // 2026-11-27 实测：只判 State 不够 —— `FinishTrade` 之后 State 变回 Idle，
+            // 集合跨图跟随就插进来往队长图跑，下一帧 Repairing 又拉回 Trade → 死循环。
+            // 现场 BOT#06：1 小时 `Idle → Trade：集合：回城修理装备` 793 次、`放弃这趟卖货` 1588 次。
+            // 用 `TeamAssembleBusy`（集合流程占用中）一起判，整个集合子步骤期间都不做跟随。
+            if (!team.Assembled && (State == BotState.Trade || State == BotState.Restock || TeamAssembleBusy))
+                return false;
+
+            // ---- 队长在别的图：跟过去 ----
+            if (_player.CurrentMap != leader.CurrentMap)
+            {                // 目标图优先用**队伍目标图**（DestinationMap），而不是队长的当前图。
+                // 2026-11-25 生产实测：队长自己在跨图移动，队员追「队长当前图」会永远在路上 ——
+                // BOT#12 追了 10 分钟、烧了 4 张回城卷，日志里目标图一直在变
+                // （潘夜村 → 沙巴克城堡 → …），距离从 111 格涨到 195 格。
+                // 集合阶段还没出发，目标仍是队长所在图（大家先在安全区碰头）。
+                MapInfo target = team.Assembled && team.DestinationMap != null
+                    ? team.DestinationMap
+                    : leader.CurrentMap?.Info;
+
+                if (target == null) return true;   // 目标图解析不出来：挡住本帧，别去跑战斗逻辑
+
+                MapInfo myMap = _player.CurrentMap?.Info;
+
+                // M5（2026-11-26 P2）：**已出发 + 队长有路线 + 自己起点不同 → 先回起点图**。
+                // 队员的传送目标只允许是 `LeaderRouteFrom`（起点）或 `LeaderDestination`（终点）；
+                // 起点不同时不许自己另开一条直达终点的路线，否则全队走不同中转城。
+                //
+                // D-12（2026-11-27 实测）：**已经跑到目标图/相邻层的队员不许被送回起点**。
+                // 现场：队员在 155（156 的下一层），而队长路线起点是失乐园 → 被判「起点不同」→
+                // 目标改成失乐园 → **往回跑** → 又从头来一遍（`暗行者` 08:20 在 155、08:22 回到失乐园）。
+                // 起点规则的用意是「别另开路线」，不是「倒退」。
+                MapInfo legTarget = target;
+
+                bool alreadyAtOrNearDestination =
+                    myMap != null && target != null
+                    && (myMap == target || Math.Abs(myMap.Index - target.Index) <= 1);
+
+                if (!alreadyAtOrNearDestination
+                    && team.Assembled && myMap != null
+                    && team.LeaderDestination != null && team.LeaderRouteFrom != null
+                    && myMap != team.LeaderRouteFrom)
+                {
+                    legTarget = team.LeaderRouteFrom;
+
+                    _followBranchNote = "回路线起点";
+                }
+
+                // 队员（2026-11-26 现场 风起时）：**组队后旧的 AutoPath（单刷图）必须立即取消**。
+                // 原来只在「_travelMap == target」时才认为「已在路上」，而队员身上挂的是组队前
+                // 启动的单刷跨图（目标图是绝望山谷3层），既不等于 target、又一直占着角色 →
+                // 传送/烧卷都排不上，只能等旧路径自己跑完（实测 109 秒）。
+                if (_player.AutoPath != null && _travelMap != legTarget)
+                {
+                    AutoPathService.Instance.Cancel(_player);
+
+                    _travelMap = null;
+                    _travelVia = null;
+                    _travelHops.Clear();
+
+                    BotLog.Info(Profile.Seq, string.Format("队员：取消组队前的旧跨图，重新规划去 {0}", legTarget.Description));
+
+                    return true;
+                }
+
+                // ③ 已经在去 legTarget 的路上。
+                if ((State == BotState.Travel || State == BotState.Teleport) && _travelMap == legTarget)
+                {
+                    // M5（P2）：自己正跑 A\*、而队长已经规划了传送路线 → 改成跟队长同一条。
+                    bool shouldFollowLeaderRoute =
+                        State == BotState.Travel
+                        && legTarget == target
+                        && team.LeaderHops.Count > 0
+                        && myMap == team.LeaderRouteFrom;
+
+                    if (!shouldFollowLeaderRoute)
+                        return false;   // 交给 ProcessTravel / ProcessTeleport 继续跑
+
+                    if (_player.AutoPath != null)
+                        AutoPathService.Instance.Cancel(_player);
+
+                    _travelMap = null;
+                    _travelHops.Clear();
+                }
+
+                // **优先复用队长的路线**（2026-11-26 用户要求「队长传哪里队员就传哪里」）。
+                // 现场：队员各自用 DestinationMap 独立规划 → 6 个人从比奇城各跑各的 A*。
+                // 起点相同的队员直接复用队长那条路线，保证全队走同一条路。
+                if (myMap != null && team.TryGetLeaderRoute(myMap, out MapInfo leaderDest, out List<int> leaderHops))
+                {
+                    // 队长走 **A\* 跨图**（没有中转城）→ 队员也直接 A\* 到同一个目标图。
+                    if (leaderHops.Count == 0)
+                    {
+                        if (State == BotState.Travel && _travelMap == leaderDest)
+                            return false;   // 已在路上，交给 ProcessTravel
+
+                        // P15（2026-11-28 实测）：**空路径退避 3 秒**。
+                        // 现场 刺血针：50 分钟内 `AUTO PATH STARTED/ENDED 失乐园 → 石刻墓穴N层` 各 **1325 次**
+                        //（每 2.3 秒一对，人一步没动）→ 卡在失乐园 → 队长 TEAM-ARRIVE 15.6 次/小时。
+                        // 这条分支是「设 _travelMap + EnterState(Travel)」让 ProcessTravel 去启动 A*，
+                        // 绕过了 P8 给 `TryStartTeamDirectTravel` 加的节流，所以空路径时每帧重试。
+                        if (SEnvir.Now < _nextFollowPathTry) return true;
+
+                        _nextFollowPathTry = SEnvir.Now.AddSeconds(3);
+
+                        _travelMap = leaderDest;
+                        _travelPoint = default;
+                        _travelVia = null;
+                        _travelHops.Clear();
+
+                        _followBranchNote = "复用队长A*路线";
+
+                        EnterState(BotState.Travel,
+                            string.Format("跟随队长 A* 前往 {0}", leaderDest.Description), TimeSpan.FromMinutes(5));
+
+                        return false;
+                    }
+
+                    // A（2026-11-26 现场）：**已经在传送这条路线 → 交回 switch 让 ProcessTeleport 真正执行**。
+                    // 原来每次都 `return true`，导致 `Process` 永远走不到 `switch` →
+                    // `ProcessTeleport` 永不执行 → 状态是 Teleport 但一步没走（位置 20 秒不变）。
+                    if (State == BotState.Teleport
+                        && _travelMap == leaderDest
+                        && _travelHops.Count > 0)
+                    {
+                        _followBranchNote = "复用队长路线（传送中）";
+
+                        return false;
+                    }
+
+                    _travelMap = leaderDest;
+                    _travelPoint = default;
+                    _travelVia = null;
+
+                    _travelHops.Clear();
+                    _travelHops.AddRange(leaderHops);
+
+                    _followBranchNote = "复用队长路线";
+
+                    BotLog.Info(Profile.Seq, string.Format("集合：复用队长路线 {0} → {1}（{2} 跳）",
+                        myMap.Description, leaderDest.Description, leaderHops.Count));
+
+                    EnterState(BotState.Teleport,
+                        string.Format("集合：跟随队长 {0} 跳传送", leaderHops.Count), TimeSpan.FromMinutes(5));
+
+                    return true;
+                }
+
+                // **多跳传送（2026-11-26 用户定案：一跳不直达就 2/3/4 跳）**。
+                //
+                // 六合石只能连主城，所以先 BFS 找「当前城 → 目标图」的最短跳数路线，
+                // 一次把中转城列表塞进 _travelHops，由 ProcessTeleport 逐跳消费。
+                // 实测最远 3 跳：潘夜岛[292] → 潘夜村[6] → 比奇城[1] → 失乐园[5]。
+                //
+                // B‴（2026-11-26）：条件从 `InSafeZone` 改为 **`HasNode(当前图)`** ——
+                // 城镇里有六合石就能传，不要求站在安全区内（队员同理）。
+                if (BotTeleportGraph.HasNode(_player.CurrentMap?.Info?.Index ?? -1))
+                {
+                    MapInfo currentInfo = _player.CurrentMap?.Info;
+
+                    if (currentInfo != null && currentInfo.Index != legTarget.Index)
+                    {
+                        List<int> route = BotTeleportGraph.FindRoute(currentInfo.Index, legTarget.Index, 4);
+
+                        if (route != null && route.Count > 0)
+                        {
+                            _travelMap = legTarget;
+                            _travelPoint = default;
+                            _travelVia = null;
+
+                            _travelHops.Clear();
+                            _travelHops.AddRange(route);
+
+                            _followBranchNote = "多跳传送";
+
+                            BotLog.Info(Profile.Seq, string.Format("集合：多跳传送 {0} → {1}（{2} 跳）",
+                                currentInfo.Description, legTarget.Description, route.Count));
+
+                            EnterState(BotState.Teleport,
+                                string.Format("集合：{0} 跳传送到 {1}", route.Count, legTarget.Description),
+                                TimeSpan.FromMinutes(5));
+
+                            return true;
+                        }
+                    }
+                }
+
+                // 兜底：当前图有能直达的石头（BFS 漏算时仍可用）。
+                NPCObject stone = BotPerception.FindTeleportStoneFor(
+                    _player.CurrentMap, legTarget.Index, _player.Level, GoldAmount());
+
+                if (stone != null)
+                {
+                    _travelMap = legTarget;
+                    _travelPoint = default;
+                    _travelVia = null;
+                    _travelHops.Clear();
+
+                    _followBranchNote = "直达石头";
+
+                    BotLog.Info(Profile.Seq, string.Format("集合：六合石传送到 {0}（不走路）", legTarget.Description));
+
+                    EnterState(BotState.Teleport,
+                        string.Format("集合：传送到 {0}", legTarget.Description), TimeSpan.FromMinutes(5));
+
+                    return true;
+                }
+
+                // B（2026-11-26 用户定案，**仅组队跟随**）：**烧卷之前先试 A\***。
+                // 相邻图（155→156）只差一个入口，A* 几步就到；烧卷回城再走回来纯属绕远。
+                // 注意：补给回城（ProcessSurvival / TryStartReturnHomeForTeleport）不走这里，仍用回城卷。
+                if (TryStartTeamDirectTravel(legTarget))
+                {
+                    _travelMap = legTarget;
+                    _travelPoint = default;
+                    _travelVia = null;
+                    _travelHops.Clear();
+
+                    _followBranchNote = "A*可走不烧卷";
+
+                    BotLog.Info(Profile.Seq, string.Format("集合：A* 可直达 {0}，不烧卷直接走", legTarget.Description));
+
+                    EnterState(BotState.Travel,
+                        string.Format("集合：直接走去 {0}", legTarget.Description), TimeSpan.FromMinutes(5));
+
+                    return true;
+                }
+
+                // 集合阶段：队员在别的图、身上有回城卷 → 先烧卷回城（比 A* 穿怪群快得多）。
+                // 回城点是绑定城，不一定是队长所在城，所以后面仍要走跨图跟随。
+                // 60 秒冷却：不加冷却会每帧烧一张，12 张卷两分钟就烧光（实测 BOT#12 连续烧）。
+                // 2026-11-26 用户要求：**优先回城卷**（不限集合阶段）—— 出发后掉队也用卷回城再传。
+                //
+                // **允许打断 Travel**（2026-11-26 现场 雷光咒）：原来要求 `State != Travel`，
+                // 结果队员带着组队前启动的跨图一直处于 Travel 状态，烧卷分支永远被跳过 →
+                // 背包 15 张卷不用，一路跑路（日志：`A* 绝望山谷1层 → 失乐园` 237 秒）。
+                // P32（2026-11-28 实测）：**相邻层绝不烧卷**。
+                // 现场 BOT#06 夜影刺：22:07:56 刚到 155（队长图），22:07:58 就
+                // `集合：烧回城卷回城（再去队长身边）` → 回失乐园 → 再跨图回 155，
+                // 每趟白烧一张卷 + 3 分钟往返，队长 TEAM-ARRIVE 21 次/小时。
+                // 相邻层（155↔156）走两步就到，A* 失败也只是暂时，不该用卷。
+                bool adjacentLayer = legTarget != null
+                                     && _player.CurrentMap?.Info != null
+                                     && Math.Abs(legTarget.Index - _player.CurrentMap.Info.Index) <= 1;
+
+                if (!adjacentLayer
+                    && SEnvir.Now >= _nextTeamScrollTime
+                    && BotActions.CountTownScroll(_player) > 0
+                    && BotActions.CanUseTownScrollHere(_player)
+                    && BotActions.ItemUseCooldownReady(_player))
+                {
+                    // 正在跨图：先取消旧路径，否则角色被 AutoPath 占着，卷用不出来。
+                    if (State == BotState.Travel || State == BotState.Teleport)
+                    {
+                        if (_player.AutoPath != null)
+                            AutoPathService.Instance.Cancel(_player);
+
+                        _travelMap = null;
+                        _travelVia = null;
+                        _travelHops.Clear();
+                    }
+
+                    if (BotActions.TryUseTownScroll(_player))
+                    {
+                        _nextTeamScrollTime = SEnvir.Now.AddSeconds(60);
+
+                        TownScrollUseCount++;
+                        _player.Character.BotTownScrollUses++;
+
+                        _followBranchNote = "烧卷回城";
+
+                        BotLog.Info(Profile.Seq, "集合：烧回城卷回城（再去队长身边）");
+
+                        return true;
+                    }
+                }
+
+                // **野外没石头、又没卷**（2026-11-26 现场 BOT#35）：先 A* 回绑定城，到了再传送。
+                // 用户要求「别跑路去」，但野外（如失乐园[5] 洞穴门口）没有六合石，
+                // 这一段「跑回城」是必要的一步；回城后立刻走 ①/② 传送，不会一路跑到目标图。
+                //
+                // D-4-2（2026-11-26 实测）：**已经是目标图的相邻层 → 不回城**。
+                // 现场：队员在 155（156 的下一层），A* 因路径 >60 点被取消 → 判「没石头没卷」→
+                // 回失乐园 → 又从失乐园来 155 → 每 2~3 秒往返一次，永远进不了 156。
+                // 相邻层就在眼前，回城纯属绕远；这里直接放行给下面的「最后一次 A*」。
+                bool atAdjacentLayer = legTarget != null
+                                       && _player.CurrentMap?.Info != null
+                                       && Math.Abs(legTarget.Index - _player.CurrentMap.Info.Index) <= 1;
+
+                if (!atAdjacentLayer && stone == null && !BotPerception.InSafeZone(_player))
+                {
+                    MapInfo homeMap = _player.Character?.BindPoint?.BindRegion?.Map;
+
+                    if (homeMap != null && homeMap != _player.CurrentMap?.Info && homeMap != legTarget)
+                    {
+                        if ((State == BotState.Travel || State == BotState.Teleport) && _travelMap == homeMap)
+                            return false;
+
+                        if (SEnvir.Now >= _nextTeamTravelTime)
+                        {
+                            _nextTeamTravelTime = SEnvir.Now.AddSeconds(20);
+
+                            _travelMap = homeMap;
+                            _travelPoint = default;
+                            _travelVia = null;
+
+                            BotLog.Info(Profile.Seq, string.Format(
+                                "集合：本图没六合石也没卷，先回 {0} 再传送", homeMap.Description));
+
+                            _followBranchNote = "回绑定城";
+
+                            EnterState(BotState.Travel,
+                                string.Format("先回 {0} 再传送", homeMap.Description), TimeSpan.FromMinutes(5));
+
+                            return false;
+                        }
+
+                        return true;
+                    }
+                }
+
+                // 5 分钟还没跟上 → 放弃跟随，就地单刷（2026-11-25 用户现场：有队员一直留在别的地图，
+                // 因为跨图追赶反复失败又反复重试，队伍名存实亡，还白占一个跟随位）。
+                if (_teamAwaySince == DateTime.MinValue)
+                {
+                    _teamAwaySince = SEnvir.Now;
+                }
+                else if (SEnvir.Now - _teamAwaySince > TimeSpan.FromMinutes(5))
+                {
+                    _teamAwaySince = DateTime.MinValue;
+
+                    BotLog.Info(Profile.Seq, "5 分钟没跟上队长，放弃跟随，就地单刷");
+
+                    team.Detach(this);
+
+                    return false;
+                }
+
+                // M13（2026-11-26 自查）：这里原来还有一条「已经在去目标图的路上 → return false」，
+                // 与分支 A ③ 的条件完全相同、③ 已经 return，属于**不可达死分支**，已删除。
+
+                // P32（2026-11-28 实测）：**目标图 == 当前图时绝不能走跨图分支**。
+                // 现场日志 `跟随队长过图：石刻墓穴1层[155] → 石刻墓穴1层[155]` ——
+                // 同图也进 Travel → 到达 → 回 Idle → 20 秒后再来一次，白耗节流窗口。
+                if (legTarget == _player.CurrentMap?.Info)
+                {
+                    _followBranchNote = "同图归队";
+
+                    return false;   // 交给同图归队（贪心 / A*）去处理
+                }
+
+                // 跨图启动节流（20 秒一次）。
+                // **必须返回 true 而不是 false**（2026-11-26 现场修复）：
+                // 返回 false 会让 Process 继续走 ProcessTeamCombat，队员就变成「等战士接敌」——
+                // 人在比奇城、队长在潘夜岛，却站着等接敌（用户现场 T1）。
+                // 只有在 Travel/Teleport 时才返回 false（让 switch 去跑 ProcessTravel）。
+                if (SEnvir.Now < _nextTeamTravelTime)
+                {
+                    _followBranchNote = "节流等待";
+
+                    return State != BotState.Travel && State != BotState.Teleport;
+                }
+
+                _nextTeamTravelTime = SEnvir.Now.AddSeconds(20);
+
+                _followBranchNote = "启动跨图";
+
+                _travelMap = legTarget;
+
+                // 落点：目标图就是队长当前图时用队长坐标，否则让 AutoPath 自己挑入口。
+                _travelPoint = legTarget == leader.CurrentMap?.Info ? leader.CurrentLocation : default;
+                _travelVia = null;
+
+                BotLog.Info(Profile.Seq, string.Format("跟随队长过图：{0}[{1}] → {2}[{3}]",
+                    _player.CurrentMap.Info?.Description ?? "?",
+                    _player.CurrentMap.Info?.Index ?? -1,
+                    legTarget.Description, legTarget.Index));
+
+                EnterState(BotState.Travel, string.Format("跟随队长前往 {0}", target.Description), TimeSpan.FromMinutes(5));
+
+                // 本帧交给 Travel 状态机（下一帧起走 ProcessTravel）。
+                return false;
+            }
+
+            // 补给同步（2026-11-25 用户要求「补给也不一样」）：队长回城补给 / 卖货时队员跟着回城。
+            // 只在「自己也确实需要补给」时跟 —— 否则队员会陪跑，白丢输出时间。
+            BotBrain leaderBrain = team.Leader;
+
+            if (leaderBrain != null
+                && (leaderBrain.State == BotState.Restock || leaderBrain.State == BotState.Trade)
+                && State != BotState.Restock && State != BotState.Trade && State != BotState.Dead
+                && NeedTeamRestock())
+            {
+                EnterState(leaderBrain.State, "跟随队长回城补给", TimeSpan.FromMinutes(5));
+
+                return true;
+            }
+
+            // D-2b（2026-11-26 实测）：**集合阶段先走进安全区**。
+            // 集合判定要求全员 `InSafeZone`，但队员常常站在圈外 8~15 格（分支 B 只在 >15 格才动），
+            // 于是「贴脸却不算集合完成」，队伍一路等到 300 秒超时。
+            // 这里优先于归队：队长已在圈内、自己在圈外 → 先走到本图最近的安全点。
+            if (!team.Assembled
+                && _player.CurrentMap?.Info != null
+                && BotPerception.InSafeZone(leader)
+                && !BotPerception.InSafeZone(_player))
+            {
+                Point safe = TownPoint(_player.CurrentMap.Info);
+
+                if (_player.AutoPath == null)
+                    AutoPathService.Instance.TryStart(_player, _player.CurrentMap.Info, safe);
+
+                _followBranchNote = "集合：走进安全区";
+
+                // D-11（2026-11-27 实测）：**必须 EnterState(Travel) + return false**。
+                // 原来这里直接 `return true` → `switch` 不执行 → `ProcessTravel` 永不跑 →
+                // 引擎的 AutoPath 没人推进 → 路径下一帧就 ENDED → 再 STARTED → 死循环，
+                // 队员每帧只挪 1 格（实测 `AUTO PATH STARTED/ENDED` 成对刷、位置几乎不动）。
+                // 这正是「中间层 return true 挡住状态机」那一类坑，走位必须交回状态机。
+                // P27（2026-11-28 实测）：**同图导航必须打标记**，否则 `ProcessTravel` 第一行
+                // `if (_travelMap == null) → Idle「没有跨图目标」` 会把它立刻打回，形成
+                // `Idle → Travel → Idle` 每帧抖动（霜火伴 BOT#22 实测 4 次/秒）。
+                _travelSameMapNav = true;
+                _travelMap = _player.CurrentMap.Info;
+                _travelPoint = safe;
+
+                if (State != BotState.Travel)
+                    EnterState(BotState.Travel, "集合：走进安全区", TimeSpan.FromSeconds(5));
+
+                return false;
+            }
+
+            // 组队集合期间「跑向安全区」用的是 AutoPath：这时不要再用贪心归队去覆盖它，
+            // 交给 `ProcessTravel` 推进（否则每帧都被 TryStepTowards 打断，路径永远走不完）。
+            if (!team.Assembled && State == BotState.Travel && _player.AutoPath != null)
+                return false;
+
+            // 同图了：**只取消「跨图」AutoPath**（2026-11-26 现场 寒霜引）。
+            //
+            // 队员在组队前启动的跨图 AutoPath（比如去蚂蚁洞穴）会一直占着角色：
+            // `TryStepTowards` 返回 Busy → 日志「归队中：Busy」永远走不动，
+            // 而 A* 目标还是那个旧图 → 看起来就是「有回城卷却还在跑路」。
+            //
+            // D-1（2026-11-26 实测修复）：**判据必须加 `_travelMap != null`**。
+            // 原来无条件取消，把 `ProcessSurvival` 的「城镇脱战走位寻路」也一起取消了：
+            //   城镇脱战（不在安全区）启动 A* → 本分支同一帧 Cancel → 下一帧又启动 → 死循环。
+            // 实测：全服 `AUTO PATH STARTED` 57 次/秒，单个队员位置 20 分钟不变，
+            // 队员永远进不了安全区 → 集合只能靠 300 秒超时 → 出发后仍走不动 → 全队到达 0。
+            // 队长侧早就写明「不要取消城镇脱战的走位寻路」，队员侧缺了同一个判断。
+            // P44②（2026-11-29 实测）：**同图归队路径不能被这里取消**。
+            // 现场 T1 队员 冷刃客（BOT#20）：
+            //   `Fight → Travel：归队（A* 绕墙）` → `Travel → Fight：被 红野猪 攻击`
+            //   → 再 `Fight → Travel：归队（A* 绕墙）`，**每秒一轮**，归队路径永远走不完，
+            //   掉队从 29 格涨到 122 格。
+            // 原因：同图归队会把 `_travelMap` 设成当前图（P27 为了骗过 ProcessTravel），
+            // 于是这行「取消跨图 AutoPath」把**自己的归队路径**也取消了 → 下一帧重启 A* → 循环。
+            if (_player.AutoPath != null && _travelMap != null && !_travelSameMapNav)
+                AutoPathService.Instance.Cancel(_player);
+
+            int distance = BotNavigator.Distance(_player.CurrentLocation, leader.CurrentLocation);
+
+            int regroup = Math.Max(2, Config.BotTeamRegroupDistance);
+            int follow = Math.Max(2, Config.BotTeamFollowDistance);
+
+            // 掉队：不管当前在干什么，先往队长身边走。
+            // 同图了：清掉「掉队计时」。
+            _teamAwaySince = DateTime.MinValue;
+
+            if (distance > regroup)
+            {
+                // A + B（2026-11-26 用户定案）：
+                // A：改用**避让活物**的走位 —— 现场多个队员挤在同一格 (159,194) 互相挡死，
+                //    `TryStepTowards` 直线撞队友 → 一直 Blocked → 原地不动。
+                // B：目标点按队员 seq 做**稳定偏移**（±3 格）—— 6 个人追同一个格必然堵，
+                //    散开目标点从源头减少拥堵（用 seq 保证每人偏移固定，不会每帧跳）。
+                // 偏移半径 6 格（2026-11-26 用户定案 A）：原来 3 格 → 6 个队员全挤在队长 3 格内 →
+                // 队长四面被占 → 避让/直线/侧移全部 Blocked → **只差 2 格也走不出去**
+                //（现场 T1 荡寇人：位置 184,183 → 安全点 182,181，20 秒不动）。
+                Point goal = OffsetFollowGoal(leader.CurrentLocation, Profile.Seq, 6);
+
+                // D-2（2026-11-26 实测）：**集合阶段必须在安全区内集合**。
+                // 集合判定带 `requireSafeZone`，而归队目标只是「队长位置偏移 6 格」——
+                // 队长站在安全区边缘时，偏移点落在圈外 → 队员贴脸了却永远不算集合完成
+                //（实测：队员贴脸却连续 5 分钟不算集合完成，最后靠 300 秒超时）。
+                // 处理：偏移点不在安全区、而队长在安全区 → 直接以队长位置为目标（城里挤一点没关系）。
+                Map map = _player.CurrentMap;
+
+                if (!team.Assembled && map != null
+                    && map.GetCell(goal)?.SafeZone == null
+                    && map.GetCell(leader.CurrentLocation)?.SafeZone != null)
+                {
+                    goal = leader.CurrentLocation;
+                }
+
+                // 2026-11-27 用户定案：**归队时被贴身攻击不要站桩**（先还手再走）。
+                if (_target != null && !_target.Dead && _target.Node != null
+                    && BotNavigator.Distance(_player.CurrentLocation, _target.CurrentLocation) <= 2)
+                {
+                    if (!BotSkills.TryCastAttack(_player, _target))
+                        BotActions.TryAttack(_player, _target);
+
+                    return true;
+                }
+
+                // P8（2026-11-27 实测）：**偏移点必须可走**。
+                // 现场 影袭客：`AUTO PATH FAIL 目的地 (52,212) 原因：目标格不存在`，**折叠了 129 次**。
+                // `OffsetFollowGoal` 是纯数学（队长位置 ± 6 格），不校验边界和墙体 ——
+                // 队长在 (58,212) 时偏移到 (52,212)，那格在 155 里不存在（墙里/越界）→ A* 永远启动不了。
+                // 退化策略：不可走就用**队长位置本身**（队长站那儿，一定可走）。
+                if (map != null && map.GetCell(goal) == null)
+                    goal = leader.CurrentLocation;
+
+                // P7（2026-11-27 用户定案）：**远距离归队走 A\*（绕墙）**。
+                // 现场 T1：队员在 155 入口 (33,211)、队长在 (37,178)，差 33 格；
+                // 归队用 `TryStepAvoidingLive` / `TryStepTowards`（都是贪心、**不绕墙**）→
+                // 日志连续 `归队中：Blocked` → 卡在洞口，队长等 180 秒超时 → 循环。
+                // 规则：>20 格用 A\*；<20 格保留贪心（近处平地更快，且 6 人同时算 A\* 会顶主循环）。
+                //
+                // P8：启动失败后 5 秒内不再试（129 次重试就是没有节流，每帧都在算 A\*）。
+                // P28（2026-11-28 实测）：**门槛从 20 降到「归队半径」，并给贪心加 Blocked 升级**。
+                // 现场 BOT#59 驱邪人：`掉队 20 格（>15），归队中：Blocked` 连续 6 次（3 分钟），
+                // 因为 `distance > 20` 不成立 → 走贪心（不绕墙）→ 永远 Blocked →
+                // 直到某次距离变 21 才升级 A*。期间队长 TEAM-ARRIVE 超时（35 次/小时）。
+                bool needPathfind = distance > regroup || _followBlockedCount >= 3;
+
+                if (needPathfind && SEnvir.Now >= _nextFollowPathTry)
+                {
+                    if (_player.AutoPath != null)
+                        return false;   // 已在归队路径上，交给 ProcessTravel 推进
+
+                    if (AutoPathService.Instance.TryStart(_player, _player.CurrentMap.Info, goal))
+                    {
+                        _followBranchNote = "归队A*";
+
+                        // P27（2026-11-28 实测）：**同图归队必须打同图导航标记**。
+                        // 现场 霜火伴（BOT#22）：每秒 4 次
+                        //   `GoHunt → Travel：归队（A* 绕墙）` → `Travel → Idle：没有跨图目标` → `Idle → GoHunt`
+                        // 原因就是这里没设 `_travelMap`，`ProcessTravel` 第一行就把它打回 Idle。
+                        // 整队因此卡在石刻墓穴1层不动。
+                        _travelSameMapNav = true;
+                        _travelMap = _player.CurrentMap.Info;
+                        _travelPoint = goal;
+
+                        // P8 的节流补上：成功后也记时间，避免「路径跑完 → 立刻重算」的高频循环。
+                        _nextFollowPathTry = SEnvir.Now.AddSeconds(2);
+                        _followBlockedCount = 0;
+
+                        if (State != BotState.Travel)
+                            EnterState(BotState.Travel, "归队（A* 绕墙）", TimeSpan.FromSeconds(5));
+
+                        return false;
+                    }
+
+                    _nextFollowPathTry = SEnvir.Now.AddSeconds(5);
+                }
+
+                BotMoveResult result = BotNavigator.TryStepAvoidingLive(_player, goal)
+                    ? BotMoveResult.Moved
+                    : BotNavigator.TryStepTowards(_player, goal);
+
+                // P28：贪心连续 Blocked 累计到 3 次 → 下一帧强制走 A*（不依赖距离）。
+                if (result == BotMoveResult.Blocked)
+                    _followBlockedCount++;
+                else
+                    _followBlockedCount = 0;
+
+                if (SEnvir.Now >= _nextFollowLog)
+                {
+                    _nextFollowLog = SEnvir.Now.AddSeconds(30);
+
+                    BotLog.Info(Profile.Seq, string.Format("掉队 {0} 格（>{1}），归队中：{2}（贪心连续 Blocked {3} 次）",
+                        distance, regroup, result, _followBlockedCount));
+                }
+
+                return result == BotMoveResult.Moved || result == BotMoveResult.Busy;
+            }
+
+            // 稍微落后：只在「手上没在打架」时靠拢，别把正在打的怪丢下。
+            if (distance > follow
+                && (State == BotState.Idle || State == BotState.GoHunt
+                    || State == BotState.Loot || State == BotState.Harvest))
+            {
+                return BotNavigator.TryStepTowards(_player, leader.CurrentLocation) == BotMoveResult.Moved;
+            }
+
+            return false;
+        }
+
+        /// <summary>
+        /// 刺客护卫（P3，2026-11-25）：远程队友被怪贴身时由刺客接手，法师不必自己脱离。
+        /// <para>
+        /// <b>只解围，不拉怪</b>：接单判据三重 —— ① 队友脚下 4 格内有怪且该怪已锁定队友
+        /// （<c>FindAttacker</c>）；② 该怪离队长 &gt; 6 格（不是战士正在拉的）；
+        /// ③ 怪离刺客 ≤ <c>BotTeamGuardRadius</c>（默认 10）。超出半径不追，刺客离开队伍等于送死。
+        /// </para>
+        /// <para>
+        /// 清怪用单体平砍（<c>TryAttack</c>），<b>禁用群攻</b> —— 群攻会把整堆怪引过来。
+        /// 目标清掉 / 消失 / 超时 15 秒 → 回游走位（交还状态机）。
+        /// </para>
+        /// </summary>
+        private bool ProcessGuard()
+        {
+            if (!Config.BotTeamGuard) return false;
+
+            BotTeam team = Team;
+
+            if (team == null || TeamRole != BotTeamRole.Guard)
+            {
+                _guardTarget = null;
+                return false;
+            }
+
+            if (SEnvir.Now < _nextGuardCheck) return false;
+
+            // 500ms 一次：每次判定要全图扫一遍怪（找「正在打远程队友的怪」），
+            // 20 支队伍 × 2 次/秒已经是上限，再密会明显拉高主循环耗时。
+            _nextGuardCheck = SEnvir.Now.AddMilliseconds(500);
+
+            PlayerObject leader = team.Leader?.Player;
+
+            if (leader == null || leader.Node == null || leader.Dead)
+            {
+                _guardTarget = null;
+                return false;
+            }
+
+            // 掉队保护：离队长太远就放弃目标（归队交给 ProcessTeamFollow）。
+            if (_player.CurrentMap == leader.CurrentMap
+                && BotNavigator.Distance(_player.CurrentLocation, leader.CurrentLocation)
+                    > Math.Max(2, Config.BotTeamGuardReturnDistance))
+            {
+                _guardTarget = null;
+                return false;
+            }
+
+            // 目标失效 / 超时
+            if (_guardTarget != null)
+            {
+                if (_guardTarget.Dead || _guardTarget.Node == null || !_guardTarget.Visible
+                    || SEnvir.Now - _guardSince > TimeSpan.FromSeconds(Math.Max(3, Config.BotTeamGuardTimeoutSeconds)))
+                {
+                    _guardTarget = null;
+                }
+            }
+
+            if (_guardTarget == null)
+            {
+                _guardTarget = FindGuardTarget(leader);
+                _guardSince = SEnvir.Now;
+
+                if (_guardTarget == null) return false;
+
+                Team.StatGuards++;
+
+                BotLog.Debug(Profile.Seq, "护卫接单：" + _guardTarget.Name);
+            }
+
+            if (BotNavigator.Distance(_player.CurrentLocation, _guardTarget.CurrentLocation) > 1)
+            {
+                BotNavigator.TryStepTowards(_player, _guardTarget.CurrentLocation);
+                return true;
+            }
+
+            BotActions.TryAttack(_player, _guardTarget);
+
+            return true;
+        }
+
+        /// <summary>
+        /// 挑一个「远程队友被贴身」的怪（最近优先）。
+        /// <para>
+        /// **只遍历一次 <c>Map.Objects</c>**：先看怪的目标 <c>monster.Target</c> 是不是本队的远程，
+        /// 再判距离。若按「每个队友调一次 <c>FindAttacker</c>」来写，4 个远程 × 每次全图扫，
+        /// 20 支队伍就是每秒几百次全图遍历 —— 主循环扛不住（项目铁律：每帧路径要省）。
+        /// </para>
+        /// </summary>
+        private MonsterObject FindGuardTarget(PlayerObject leader)
+        {
+            Map map = _player.CurrentMap;
+
+            if (map == null) return null;
+
+            int radius = Math.Max(3, Config.BotTeamGuardRadius);
+
+            // 远程脚下 4 格内有怪就算「被近身」（与方案 §4.3 一致）。
+            const int threatenedRange = 4;
+
+            // 该怪离队长 ≤6 格 → 战士正在拉，别抢（抢了等于把仇恨拉到自己身上）。
+            const int leaderOwnRange = 6;
+
+            MonsterObject best = null;
+            int bestDistance = int.MaxValue;
+
+            foreach (MapObject ob in map.Objects)
+            {
+                if (!(ob is MonsterObject monster)) continue;
+                if (monster.Dead || monster.Node == null || !monster.Visible) continue;
+
+                // 宠物不算（打宠物只会跟主人结仇）。
+                if (monster.PetOwner != null) continue;
+
+                if (!(monster.Target is PlayerObject victim)) continue;
+
+                BotBrain mate = victim.Bot;
+
+                if (mate == null || !ReferenceEquals(mate.Team, Team)) continue;
+                if (mate.TeamRole != BotTeamRole.Dps && mate.TeamRole != BotTeamRole.Healer) continue;
+
+                if (BotNavigator.Distance(victim.CurrentLocation, monster.CurrentLocation) > threatenedRange) continue;
+                if (BotNavigator.Distance(monster.CurrentLocation, leader.CurrentLocation) <= leaderOwnRange) continue;
+
+                int distance = BotNavigator.Distance(_player.CurrentLocation, monster.CurrentLocation);
+
+                if (distance > radius || distance >= bestDistance) continue;
+
+                best = monster;
+                bestDistance = distance;
+            }
+
+            return best;
+        }
+
+        #endregion
 
         /// <summary>
         /// 说话（P2-1）。
