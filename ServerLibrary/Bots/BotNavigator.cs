@@ -177,15 +177,61 @@ namespace Server.Bots
         /// </summary>
         public static bool TryStepAvoidingLiveNear(PlayerObject player, Point target, int radius)
         {
+            return TryStepAvoidingLiveNearEx(player, target, radius,
+                out _, out _, out _, out _);
+        }
+
+        /// <summary>
+        /// 同上，额外带出**内部过程数据**（2026-12-01 诊断用）。
+        /// <para>
+        /// 为什么需要：生产实测假人卡在洞里 13 分钟不动、每 20 秒一条「够不到」，
+        /// 但看不出是「怪周围没有可走的终点」还是「有终点但 A* 算不出路」
+        /// 还是「A* 算出路了但第一步 Move 被拒」—— 三者修法完全不同。
+        /// </para>
+        /// </summary>
+        /// <param name="targetCount">怪周围收集到的可走终点数。</param>
+        /// <param name="pathFound">A* 是否算出了路径。</param>
+        /// <param name="pathLength">路径点数（含起点）。</param>
+        /// <param name="degraded">
+        /// 是否走了**降级路径**（避让模式无路，改成「允许穿过活物」才算出来）。
+        /// </param>
+        public static bool TryStepAvoidingLiveNearEx(PlayerObject player, Point target, int radius,
+            out int targetCount, out bool pathFound, out int pathLength, out bool degraded)
+        {
+            targetCount = 0;
+            pathFound = false;
+            pathLength = 0;
+            degraded = false;
+
             if (player == null || player.Dead || player.CurrentMap == null) return false;
 
             if (!player.CanMove) return false;
 
             HashSet<Point> targets = CollectWalkableAround(player, player.CurrentMap, target, radius);
 
+            targetCount = targets.Count;
+
             if (targets.Count == 0) return false;
 
-            if (!AutoPathRoutePlanner.TryBuildCurrentPathTo(player, targets, true, out List<Point> path)) return false;
+            // P93（2026-12-01 生产实测）：**避让模式无路时降级重试**。
+            //
+            // 现场 6 分钟 73 条「够不到」，**73/73 都是 `找到路=False`**，而 `终点=2~5`（终点集不空）。
+            // 样本形态完全一致：3 格内 6~20 只怪 + 假人周围 3~5 个地图空洞（X）。
+            // 根因：`avoidLiveObjects = true` 把**所有怪格当硬障碍**，
+            // 怪密集 + 地图空洞把整片区域封死 → A* 算不出路 → 假人一动不动（13 分钟坐标不变）。
+            //
+            // 降级策略：允许穿过活物再算一次。代价是可能从怪身上踩过去（挨打），
+            // 但「站着不动」同样挨打、而且一只怪都打不到 —— 两害相权取轻。
+            if (!AutoPathRoutePlanner.TryBuildCurrentPathTo(player, targets, true, out List<Point> path))
+            {
+                if (!AutoPathRoutePlanner.TryBuildCurrentPathTo(player, targets, false, out path))
+                    return false;
+
+                degraded = true;
+            }
+
+            pathFound = true;
+            pathLength = path?.Count ?? 0;
 
             if (path == null || path.Count < 2) return false;
 
@@ -372,10 +418,22 @@ namespace Server.Bots
         /// <para>追会跑的怪必须有这条兜底：怪站在 A* 的终点上，最后一步永远迈不进去。</para>
         /// </summary>
         public static bool TryStepAdjacent(PlayerObject player, Point target)
+            => TryStepAdjacentResult(player, target) == BotMoveResult.Moved;
+
+        /// <summary>
+        /// 朝目标贴一步，**区分失败原因**（P81-B，2026-11-30）。
+        /// <para>
+        /// 原来的 <see cref="TryStepAdjacent"/> 只返回 bool，调用方一律映射成 `Blocked`。
+        /// 但「动作硬直中不能动」和「四周都走不通」是两回事：
+        /// 前者应该等下一帧（Busy），后者才该换点。
+        /// 现场 120/120 条「目标够不到」都是 `CanMove=False` 造成的误判 —— 硬直期每帧弃一个刷怪点。
+        /// </para>
+        /// </summary>
+        public static BotMoveResult TryStepAdjacentResult(PlayerObject player, Point target)
         {
-            if (player?.CurrentMap == null || player.Dead) return false;
-            if (!player.CanMove) return false;
-            if (player.CurrentLocation == target) return false;
+            if (player?.CurrentMap == null || player.Dead) return BotMoveResult.Blocked;
+            if (!player.CanMove) return BotMoveResult.Busy;
+            if (player.CurrentLocation == target) return BotMoveResult.Arrived;
 
             MirDirection primary = Functions.DirectionFromPoint(player.CurrentLocation, target);
             int currentDistance = Distance(player.CurrentLocation, target);
@@ -398,10 +456,10 @@ namespace Server.Bots
 
                 player.Move(direction, 1);
 
-                return true;
+                return BotMoveResult.Moved;
             }
 
-            return false;
+            return BotMoveResult.Blocked;
         }
 
         /// <summary>两点之间的曼哈顿距离，用于「够不够近」这类粗判断（与引擎的 Functions.Distance 不同，后者是对角距离）。</summary>

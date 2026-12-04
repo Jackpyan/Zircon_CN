@@ -59,6 +59,38 @@ namespace Server.Bots
         /// <summary>全部成员，<b>含队长</b>。</summary>
         public readonly List<BotBrain> Members = new List<BotBrain>();
 
+        /// <summary>
+        /// 集合图（P117，2026-12-02 用户定案）：全队回城后**离 <see cref="DestinationMap"/> 最近**的那张图。
+        /// <para>
+        /// 现场：原来集合点是「队长当前图」，队长在哪全队就往哪集合 ——
+        /// 队长可能在离刷怪目的地最远的角落，全队白跑一趟。
+        /// </para>
+        /// <para>算法规格见 <see cref="ResolveAssembleMap"/>。</para>
+        /// </summary>
+        public MapInfo AssembleMap { get; set; }
+
+        /// <summary>集合图算好的时刻（5 分钟内不重算，避免每次集合都跑一遍 BFS）。</summary>
+        public DateTime AssembleMapAt { get; set; }
+
+        /// <summary>
+        /// 组队选点诊断钩子的下次打印时刻（P121，2026-12-02 用户要求）。
+        /// <para>
+        /// 每队 60 秒一条，打印「目标图刷怪区数量 + 每个区的包围盒 + 本次选中的点 + 该点 8 格怪数」，
+        /// 用来确认「刷怪区是否分散在全图」。**验证完就删掉这个钩子**。
+        /// </para>
+        /// </summary>
+        public DateTime NextAdvanceProbeAt { get; set; }
+
+        /// <summary>
+        /// 集合流程「去集合图」的起始时刻（P132-①，2026-12-03 用户定案）：
+        /// 5 分钟没到 → 队员退队自己单刷。
+        /// </summary>
+        public DateTime AssembleTravelSince { get; set; }
+
+        /// <summary>下次允许补人的时刻（P132-②，30 秒节流）。</summary>
+        public DateTime NextRecruitAt { get; set; }
+
+
         public DateTime CreatedAt { get; private set; }
 
         /// <summary>
@@ -251,12 +283,20 @@ namespace Server.Bots
         /// <summary>
         /// 重新进入集合（2026-11-25 v2）：队长到达目标图后要等队员到齐才开打，
         /// 或者补给完回城后重新集合。
-        /// <para><b>不设时间超时</b>（用户定案），卡死的队员由 <see cref="TrackProgress"/> 摘掉。</para>
+        /// <para>
+        /// P124（2026-12-02 钩子实测）：**必须设超时**。
+        /// 原来设 `MaxValue`（用户定案「不设时间超时」），靠 <see cref="TrackProgress"/> 摘卡死队员 ——
+        /// 但 `TrackProgress` **只检查跨图成员**（`if (player.CurrentMap != leader.CurrentMap)`），
+        /// 同图卡住的摘不掉 → 现场 10 队 43 分钟一次都没出发（补给完成 54 次、集合完成 0 次）。
+        /// </para>
         /// </summary>
         public void MarkAssembling()
         {
             Assembled = false;
-            AssembleDeadline = DateTime.MaxValue;
+
+            // 和 Create() 同口径：至少 3 分钟，默认取配置的 BotTeamAssembleTimeoutSeconds（300 秒）
+            AssembleDeadline = SEnvir.Now.AddSeconds(Math.Max(180, Config.BotTeamAssembleTimeoutSeconds));
+
             SetPhase(BotTeamPhase.Assembling);
         }
 
@@ -842,6 +882,122 @@ namespace Server.Bots
         public MapInfo DestinationMap { get; private set; }
 
         /// <summary>把配置里的第一个地图索引解析成 <see cref="MapInfo"/>（没有配置返回 null）。</summary>
+        /// <summary>
+        /// 算集合图（P117，2026-12-02 用户定案）。
+        /// <para>
+        /// **算法**：把全队按「回城图」（<c>BindPoint.BindRegion.Map</c>）分组统计人数，
+        /// 对每张图算「到 <see cref="DestinationMap"/> 的六合石跳数」，选**跳数最小**的；
+        /// 跳数相同 → 选**队员人数多**的那张（用户确认）。
+        /// </para>
+        /// <para>
+        /// 六合石用 <see cref="BotTeleportGraph.FindRoute"/> 的默认 <c>maxHops=4</c> ——
+        /// 保证所有安全区地图都可达（用户确认「没直达就走 4 跳中转」）。
+        /// </para>
+        /// <para>
+        /// 结果缓存 5 分钟（<see cref="AssembleMapAt"/>）：`ProcessTeamAssemble` 每帧都会调，
+        /// 不缓存就是每帧一次 BFS × 6 人。
+        /// </para>
+        /// </summary>
+        public void ResolveAssembleMap()
+        {
+            // P118（2026-12-02 用户要求）：**整个队伍只算一次，结果共享给所有队员**。
+            //
+            // 现场：日志出现 `可选回城图 3 张` 和 `可选回城图 2 张` 两种结果 —— 说明算了不止一次
+            // （不同队员/不同时刻各算一遍，队伍人数变化后结果还不同）。
+            //
+            // 现在：`AssembleMapAt` 一旦有值就跳过（**不管算出来是不是 null**）——
+            // 之前判据是 `AssembleMap != null && ...`，算出 null（没有合法图）时每次都重算。
+            if (AssembleMapAt != default && SEnvir.Now - AssembleMapAt < TimeSpan.FromMinutes(5)) return;
+
+            // 按「回城图」（BindPoint）分组统计人数
+            Dictionary<MapInfo, int> homes = new Dictionary<MapInfo, int>();
+
+            for (int i = 0; i < Members.Count; i++)
+            {
+                PlayerObject player = Members[i]?.Player;
+                MapInfo home = player?.Character?.BindPoint?.BindRegion?.Map;
+
+                if (home == null) continue;
+
+                homes.TryGetValue(home, out int count);
+                homes[home] = count + 1;
+            }
+
+            // P117 修订（2026-12-02 用户澄清）：
+            // **集合图 = 队员回城卷后所在的城**（不是「离刷怪目的地最近」）。
+            //
+            // 用户原话：「所谓的集合地图是所有队员使用回城卷后所在的地图
+            //（要有安全区、六合石、补给 NPC 和维修装备 NPC 的地图）」。
+            //
+            // 所以判据是「这张回城图能不能支撑集合流程」，三条硬要求：
+            //   ① 有安全区（一键回收 / 补给不被打断）
+            //   ② 有六合石（出发时全队能走同一条传送路线）
+            //   ③ 有药店（补给）+ 有修理铺（修装备）
+            //
+            // 满足条件的图里，选**队员人数最多**的（人最多的城，集合成本最低）。
+            MapInfo best = null;
+            int bestCount = 0;
+
+            foreach (KeyValuePair<MapInfo, int> kv in homes)
+            {
+                MapInfo home = kv.Key;
+
+                if (!IsValidAssembleMap(home)) continue;
+
+                if (kv.Value > bestCount)
+                {
+                    bestCount = kv.Value;
+                    best = home;
+                }
+            }
+
+            if (best == null)
+            {
+                // 所有回城图都不满足（缺 NPC / 缺六合石）→ 退回队长当前图（保底，不卡死）
+                best = Leader?.Player?.CurrentMap?.Info;
+                bestCount = 0;
+            }
+
+            AssembleMap = best;
+            AssembleMapAt = SEnvir.Now;
+
+            if (AssembleMap != null)
+            {
+                BotLog.Info(0, string.Format(
+                    "集合图：{0}（回城图，本图 {1} 人，可选回城图 {2} 张）",
+                    AssembleMap.Description, bestCount, homes.Count));
+            }
+        }
+
+        /// <summary>
+        /// 这张回城图能不能当集合图（P117 修订）：
+        /// **有安全区 + 有六合石 + 有药店（补给）+ 有修理铺（修装备）**。
+        /// <para>用户 2026-12-02 原话：「要有安全区、六合石、补给 NPC 和维修装备 NPC 的地图」。</para>
+        /// </summary>
+        private static bool IsValidAssembleMap(MapInfo map)
+        {
+            if (map == null) return false;
+
+            // ① 安全区
+            if (!BotPerception.HasSafeZone(map)) return false;
+
+            // ② 六合石
+            if (!BotTeleportGraph.HasNode(map.Index)) return false;
+
+            // 运行时 Map 对象（FindTrader / FindRepairShop 要的是 Map，不是 MapInfo）
+            Map runtimeMap = SEnvir.GetMap(map);
+
+            if (runtimeMap == null) return false;
+
+            // ③ 药店（补给）：有收/卖 Consumable 的商人
+            if (BotPerception.FindTrader(runtimeMap, ItemType.Consumable) == null) return false;
+
+            // ④ 修理铺：有收 Weapon 的修理页（三家修理铺之一）
+            if (BotPerception.FindRepairShop(runtimeMap, ItemType.Weapon) == null) return false;
+
+            return true;
+        }
+
         public static MapInfo ResolveDestinationMap()
         {
             string raw = Config.BotTeamMaps ?? string.Empty;
@@ -943,6 +1099,23 @@ namespace Server.Bots
             // 只清「还指向本队」的引用：避免把已经加入新队的人误清掉。
             if (ReferenceEquals(brain.Team, this))
             {
+                // P71（2026-11-30 实测）：**必须同时退出引擎组队**。
+                //
+                // 原来只清 `brain.Team`，而 `player.GroupMembers` 仍指向旧队伍 →
+                // 这批人既不走组队分支（Team==null），也不能被重新招募
+                //（`BuildTeams` / `PickTeamMates` 都用 `GroupMembers != null` 挡人）
+                // → 永久卡在中间态。
+                //
+                // 现场：09:50~09:56 组队成功 3 次后，30 分钟 0 次；队伍数 5 → 2 → 4 → 2 → 1 一路掉，
+                // 95 个单刷假人"看起来都已在队伍里"，编队器无一人可招。
+                //
+                // 引擎 `GroupLeave` 对队长/队员都成立：队长离开会把队长转给下一个成员，
+                // 只剩 1 人时他自己也退 —— 所以 `Disband` 里逐个 Detach 也能把整队正确拆掉。
+                PlayerObject player = brain.Player;
+
+                if (player != null && player.Node != null && player.GroupMembers != null)
+                    player.GroupLeave();
+
                 brain.Team = null;
                 brain.TeamRole = BotTeamRole.Dps;
 

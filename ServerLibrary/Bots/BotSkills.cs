@@ -1049,31 +1049,127 @@ namespace Server.Bots
             return true;
         }
 
+        /// <summary>
+        /// 一次补毒尝试的结果（P91，2026-12-01）。
+        /// <para>
+        /// 为什么要枚举而不是 bool：生产实测熔断 21 次/分钟，日志只有「连续 8 次没补上」，
+        /// 看不出原因。加了 <c>out string</c> 后查明是
+        /// <b>`CanCast=false`（施法硬直）9 次 + 换粉 9 次</b> —— 这两类都<b>不是真失败</b>，
+        /// 却被当成失败累计到 8 次触发熔断。
+        /// </para>
+        /// <para>现在用枚举区分，调用方只对「真失败」累计熔断计数。</para>
+        /// </summary>
+        public enum PoisonOutcome
+        {
+            /// <summary>本帧真的放出了施毒术。</summary>
+            Cast = 0,
+
+            /// <summary>
+            /// 刚发起换粉（<c>ItemMove</c> 要下一帧才生效）。
+            /// <b>不是失败</b> —— 调用方应给 500~600ms 冷却后再试，不要计熔断。
+            /// </summary>
+            Swapping,
+
+            /// <summary>两种毒都齐了，该去打火符。<b>不是失败</b>。</summary>
+            NotNeeded,
+
+            /// <summary>施法硬直中（<c>CanCast=false</c>）。<b>不是失败</b>，等硬直结束即可。</summary>
+            Blocked,
+
+            /// <summary>目标超出施法距离（10 格）。调用方应去追。</summary>
+            TooFar,
+
+            /// <summary>没学施毒术 / 等级不够。</summary>
+            NoSkill,
+
+            /// <summary>蓝不够。</summary>
+            NoMana,
+
+            /// <summary>技能冷却中。</summary>
+            Cooldown,
+
+            /// <summary>毒药粉不足。</summary>
+            NoAmmo,
+
+            /// <summary>目标或自身状态不合法（死亡 / 离场）。</summary>
+            Invalid,
+        }
+
+        /// <summary>
+        /// 给目标补毒：只要绿毒 / 红毒缺一种就放一次施毒术，返回**本次是否真的发出了施毒术**。
+        /// <para>
+        /// ⚠ 返回 true 的语义是「本帧确实放了一次毒」，调用方据此 <c>return</c> 结束本帧。
+        /// <b>换粉、换装、距离不够都不算施放</b>，一律返回 false ——
+        /// 这条约定是 2026-12-01 修死循环时定下的，见下面的 P85 注释。
+        /// </para>
+        /// </summary>
         public static bool TryApplyPoison(PlayerObject player, MonsterObject monster,
             bool preferGreenWhenBothMissing = true)
         {
-            if (player?.Character == null || monster == null) return false;
+            return TryApplyPoison(player, monster, preferGreenWhenBothMissing, out _);
+        }
+        /// <summary>
+        /// 同上，额外带出**本次尝试的结果分类**（P91，2026-12-01）。
+        /// <para>
+        /// 用枚举而不是字符串：调用方要按类别决定「算不算失败」，
+        /// 比字符串前缀匹配可靠（见 <see cref="PoisonOutcome"/> 的说明）。
+        /// </para>
+        /// </summary>
+        public static bool TryApplyPoison(PlayerObject player, MonsterObject monster,
+            bool preferGreenWhenBothMissing, out PoisonOutcome outcome)
+        {
+            outcome = PoisonOutcome.Invalid;
 
+            if (player?.Character == null || monster == null) return false;
             if (player.Class != MirClass.Taoist) return false;
             if (player.Dead || monster.Dead || monster.Node == null) return false;
 
-            if (!player.GetMagic(MagicType.PoisonDust, out MagicObject magic)) return false;
+            if (!player.GetMagic(MagicType.PoisonDust, out MagicObject magic))
+            {
+                outcome = PoisonOutcome.NoSkill;
+                return false;
+            }
 
-            if (!magic.CanUseMagic()) return false;
-            if (!magic.CheckCost()) return false;
-            if (SEnvir.Now < magic.Magic.Cooldown) return false;
+            if (!magic.CanUseMagic()) { outcome = PoisonOutcome.NoSkill; return false; }
 
-            if (!HasAmmo(player, MagicType.PoisonDust)) return false;
+            if (!magic.CheckCost()) { outcome = PoisonOutcome.NoMana; return false; }
+
+            if (SEnvir.Now < magic.Magic.Cooldown) { outcome = PoisonOutcome.Cooldown; return false; }
+
+            if (!HasAmmo(player, MagicType.PoisonDust)) { outcome = PoisonOutcome.NoAmmo; return false; }
 
             // 两种毒都齐了，不用补 → 去打（灵魂火符等）。
-            if (HasBothPoisons(monster)) return false;
+            if (HasBothPoisons(monster)) { outcome = PoisonOutcome.NotNeeded; return false; }
+
+            // P85（2026-12-01 生产实测）**距离门必须在这里，不能放到换粉之后**。
+            //
+            // 现场：4 个道士（12/12/12/13 级）8 小时日志 **99% 全是「补毒」**，
+            // 每 250ms 一条（正好等于调用方节流），距离从 7 格一路到 **164 格**都在打，
+            // 164 格出现 6835 次；同期移动 / 平砍 / 施法记录各只有 1~18 条，击杀停在 103~127。
+            //
+            // 死循环成因（三件事叠加）：
+            //   ① 目标离得远，毒**从来没施上去过** → `HasGreenPoison/HasRedPoison` 恒为 false
+            //   ② `TakePoisonAlternation()` 每次调用都翻转 → `wantGreen` 每帧在绿/红之间跳
+            //   ③ 槽里只能装备一种粉 → `equippedIsGreen != wantGreen` **每帧都成立**
+            //   → 每帧走「换粉」分支，而换粉当时 `return TrySwapPoisonDust(...)`，
+            //     背包有粉就返回 true → 调用方认为「已施毒」→ `return` 结束本帧
+            //   → **永远走不到下面的距离检查、走不到移动/平砍分支**，道士原地站桩
+            //
+            // 修法：距离门提到最前面（不靠近就没必要换粉），换粉只改装备、返回 false。
+            int distance = BotNavigator.Distance(player.CurrentLocation, monster.CurrentLocation);
+
+            if (distance > Globals.MagicRange)
+            {
+                outcome = PoisonOutcome.TooFar;
+                return false;
+            }
 
             // **按需切换毒药粉 + 只补缺的那种**（2026-11-25 用户定的规格）。
             //
             // 引擎 `UsePoison` 返回的是**当前装备的毒药粉物品的 Shape**（0 = 绿毒，非 0 = 红毒），
             // 一次只能装一种粉。所以流程是：
             //   缺绿 → 换绿粉 → 放绿毒；绿齐了缺红 → 换红粉 → 放红毒；两种都齐 → 换回绿粉去打火符。
-            // 换粉那一帧直接返回（装备切换要走 ItemMove，下一帧才生效）。
+            // 换粉那一帧直接返回 false（装备切换要走 ItemMove，下一帧才生效）。
             bool needGreen = !HasGreenPoison(monster);
             bool needRed = !HasRedPoison(monster);
 
@@ -1100,14 +1196,36 @@ namespace Server.Bots
 
             if (!equippedReady || equippedIsGreen != wantGreen)
             {
-                // 换粉（本帧算已处理，下一帧再施毒）；没有那种粉就直接放弃，去打别的技能。
-                return BotActions.TrySwapPoisonDust(player, wantGreen);
+                // P85：换粉**只改变装备**，不算「放了一次毒」—— 必须返回 false，
+                // 让调用方继续走后面的移动 / 平砍 / 其它技能。
+                // 原来这里 `return true` 是死循环的第 ③ 环（见上面的完整成因）。
+                if (BotActions.TrySwapPoisonDust(player, wantGreen))
+                {
+                    // ItemMove 要下一帧才生效 —— 这不是失败，调用方应给 500~600ms 冷却。
+                    outcome = PoisonOutcome.Swapping;
+                    return false;
+                }
+
+                // P89（2026-12-01 生产实测）：**换不成不能再死等**。
+                //
+                // `TrySwapPoisonDust` 返回 false 只有一种可能：**背包里没有想要的那种颜色的粉**。
+                // 原来这里无条件 `return false`，于是只要背包缺一种颜色（比如绿粉还有 4995 个、
+                // 红粉已经用完），就会每帧都走这条分支 → 每帧 false → 8 次（1.6 秒）熔断 →
+                // 静默 10 秒 → 又来一轮。实测 **28 次/分钟**，样本全是
+                // `距离=3 蓝=48/74 毒粉槽=4995`（距离近、蓝够、槽里有粉）。
+                //
+                // 现在：换不成 → **用槽里现有的颜色施毒**。毒照样生效（绿毒掉血 / 红毒降防），
+                // 只是这一次的颜色不是「交替位想要的那个」—— 比站着不放强得多。
+                // 槽里真没粉的情况在更上面的 `HasAmmo` 就已经返回了，走不到这里。
+                // 继续往下用槽里现有的颜色施毒。
             }
 
-            int distance = BotNavigator.Distance(player.CurrentLocation, monster.CurrentLocation);
-
-            if (distance > Globals.MagicRange) return false;
-            if (!player.CanCast) return false;
+            if (!player.CanCast)
+            {
+                // 施法硬直 —— 正常状态，不是失败。
+                outcome = PoisonOutcome.Blocked;
+                return false;
+            }
 
             player.Magic(new C.Magic
             {
@@ -1116,6 +1234,8 @@ namespace Server.Bots
                 Location = monster.CurrentLocation,
                 Direction = Functions.DirectionFromPoint(player.CurrentLocation, monster.CurrentLocation),
             });
+
+            outcome = PoisonOutcome.Cast;
 
             return true;
         }
@@ -1156,6 +1276,21 @@ namespace Server.Bots
         /// </para>
         /// <returns>本次施放的技能（<see cref="MagicType.None"/> 表示没施放）。</returns>
         /// </summary>
+        /// <summary>
+        /// 道士召唤技能 → 召唤物类型映射（P72，2026-11-30）。
+        /// <para>
+        /// **不含 <c>SummonDead</c>（亡灵召唤）**：它必须选一具尸体才能施放（<c>target.Dead</c> 为真），
+        /// 不是常规宝宝，混进来会让「缺哪种召哪种」反复尝试失败。
+        /// </para>
+        /// </summary>
+        private static readonly (MagicType Skill, MonsterFlag Flag)[] SummonSkills =
+        {
+            (MagicType.SummonSkeleton, MonsterFlag.Skeleton),
+            (MagicType.SummonJinSkeleton, MonsterFlag.JinSkeleton),
+            (MagicType.SummonShinsu, MonsterFlag.Shinsu),
+            (MagicType.SummonDemonicCreature, MonsterFlag.InfernalSoldier),
+        };
+
         public static MagicType TrySummonPet(PlayerObject player)
         {
             if (player?.Character == null) return MagicType.None;
@@ -1172,27 +1307,54 @@ namespace Server.Bots
             // 宠物位未满：引擎上限 2 只，满了不召（宠物活着占位 = 不需要补召）。
             if (player.Pets != null && player.Pets.Count >= 2) return MagicType.None;
 
-            // P50（2026-11-29 实测）：**缺哪种召哪种**，两种都在就不召。
+            // P72（2026-11-30 用户定案）：**按技能等级取最高的 2 个召唤技能，各招 1 个类型**。
             //
-            // 引擎 `SummonShinsu.MagicComplete` 的逻辑是：
-            //   已有**同种**宠物 → `PetRecall()`（把宠物召回身边），**不新增**。
-            // 所以「已有神兽还召神兽」= 每秒把宠物召回一次，白烧 5 个护身符 + 蓝。
-            // 现场 雷霆（BOT#25，39 级道士）15:30 后召唤 258 次、宠物始终 1 只、
-            // 蓝从 321 掉到 201，就是这个循环。
+            // 旧实现（P50）只认「神兽 + 骷髅」两个技能写死 —— 学了「金甲骷髅 / 魔兽」也不召，
+            // 而且不看技能等级：骷髅 1 级、神兽 3 级时仍然两个都召，
+            // 学了 3 个技能时也无法选出"最高的 2 个"。
             //
-            // 神兽与骷髅是**不同 MonsterInfo**，可以同时存在（引擎上限 2 只）——
-            // 所以正确做法是：有神兽缺骷髅就召骷髅，有骷髅缺神兽就召神兽，两只都在就不召。
-            bool hasShinsu = player.Pets != null
-                             && player.Pets.Any(pet => pet?.MonsterInfo?.Flag == MonsterFlag.Shinsu);
-            bool hasSkeleton = player.Pets != null
-                               && player.Pets.Any(pet => pet?.MonsterInfo?.Flag == MonsterFlag.Skeleton);
+            // 新规则：
+            //   ① 只有 1 个召唤技能 → 招 1 个
+            //   ② ≥2 个 → 按**技能等级**（UserMagic.Level）降序取前 2 个，各招 1 个类型
+            //   ③ 同等级按**学习等级**（NeedLevel1）降序 —— 高级技能优先
+            //   ④ 只补「缺失的类型」：已有同类宝宝就跳过（避免引擎 PetRecall 空转烧蓝）
+            //   ⑤ 严格只在前 2 个里选（A 方案）：前 2 个放不出来就不召，不降级到第 3、4 个
+            List<(MagicType Skill, MonsterFlag Flag, int Level, int LearnLevel)> learned =
+                new List<(MagicType, MonsterFlag, int, int)>();
+
+            foreach ((MagicType skill, MonsterFlag flag) in SummonSkills)
+            {
+                if (!player.GetMagic(skill, out MagicObject magic)) continue;   // 没学
+                if (!SummonReady(player, magic)) continue;                       // 没蓝/没符/冷却
+
+                learned.Add((skill, flag, magic.Magic.Level, magic.Magic.Info?.NeedLevel1 ?? 0));
+            }
+
+            if (learned.Count == 0) return MagicType.None;
+
+            learned.Sort((a, b) =>
+            {
+                int byLevel = b.Level.CompareTo(a.Level);
+
+                return byLevel != 0 ? byLevel : b.LearnLevel.CompareTo(a.LearnLevel);
+            });
+
+            // 引擎宠物上限 2 只 → 最多看前 2 个技能。
+            int topCount = Math.Min(2, learned.Count);
 
             MagicType type = MagicType.None;
 
-            if (!hasShinsu && player.GetMagic(MagicType.SummonShinsu, out MagicObject shinsu) && SummonReady(player, shinsu))
-                type = MagicType.SummonShinsu;
-            else if (!hasSkeleton && player.GetMagic(MagicType.SummonSkeleton, out MagicObject skeleton) && SummonReady(player, skeleton))
-                type = MagicType.SummonSkeleton;
+            for (int i = 0; i < topCount; i++)
+            {
+                // 已有同类宝宝 → 跳过（引擎对同种宠物是 PetRecall，不会新增）。
+                bool alive = player.Pets != null
+                             && player.Pets.Any(pet => pet?.MonsterInfo?.Flag == learned[i].Flag);
+
+                if (alive) continue;
+
+                type = learned[i].Skill;
+                break;
+            }
 
             if (type == MagicType.None) return MagicType.None;
 
@@ -1279,6 +1441,28 @@ namespace Server.Bots
             }
 
             return false;
+        }
+
+        /// <summary>
+        /// 该职业最关键的技能（技能自检时判断「补技能有没有生效」）。
+        /// <para>
+        /// 法师火球术（7 级）、道士灵魂火符（13 级）、战士刺杀剑术（19 级）、刺客出血（20 级）。
+        /// 战士原来落进 else 分支被检查成火球术，必然「未学」，等于自检恒报失败（2026-12-01 修）。
+        /// </para>
+        /// </summary>
+        public static MagicType KeyMagicOf(MirClass cls)
+        {
+            switch (cls)
+            {
+                case MirClass.Taoist:
+                    return MagicType.ExplosiveTalisman;
+                case MirClass.Warrior:
+                    return MagicType.Thrusting;
+                case MirClass.Assassin:
+                    return MagicType.Hemorrhage;
+                default:
+                    return MagicType.FireBall;
+            }
         }
 
         /// <summary>已学技能数（后台展示用）。</summary>

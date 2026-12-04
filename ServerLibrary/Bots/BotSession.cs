@@ -51,6 +51,25 @@ namespace Server.Bots
         public BotBrain Brain { get; private set; }
         public CharacterInfo Character { get; private set; }
 
+        /// <summary>
+        /// 最近一次登录用的**角色真实职业**（P74 修正，2026-11-30）。
+        /// <para>
+        /// 为什么需要缓存：改 names.txt 不会给已建好的角色改名/改职业，
+        /// 老号的真实职业可能和名单里写的职业完全不同（现场：名单写「法师」的序号，
+        /// 实际登录的是「战士」老号）。配额如果只按 <c>Profile.Class</c> 算，
+        /// 就会出现「页面显示 5/5/10/10，实际在线 10/8/8/4」的错位。
+        /// 这里记下每号真正登录过的职业，配额与统计都以它为准。
+        /// </para>
+        /// <para><c>null</c> = 还没登录过（新建号按 <see cref="Profile"/> 的职业建号，两者一致）。</para>
+        /// </summary>
+        public MirClass? LastClass { get; private set; }
+
+        /// <summary>记下真实职业（登录/在线巡检时调用）。</summary>
+        public void NoteRealClass(MirClass cls) => LastClass = cls;
+
+        /// <summary>配额与统计用的职业：真实职业优先，没有就用名单里的。</summary>
+        public MirClass EffectiveClass => LastClass ?? Character?.Class ?? Profile.Class;
+
         public string LastError { get; private set; } = string.Empty;
         public int Failures { get; private set; }
         public DateTime OnlineSince { get; private set; } = DateTime.MinValue;
@@ -209,7 +228,7 @@ namespace Server.Bots
 
             if (SEnvir.Now > _phaseDeadline)
             {
-                Fail(string.Format("{0} 阶段超时", Phase));
+                Fail(string.Format("{0} 阶段超时", PhaseText(Phase)));
                 return;
             }
 
@@ -474,6 +493,29 @@ namespace Server.Bots
         private void Schedule(BotOptions options)
         {
             NextStepTime = SEnvir.Now + options.NextStepDelay();
+        }
+
+        /// <summary>
+        /// 上线阶段的中文名（P118，2026-12-02 用户要求：后台「最后错误」不许出现英文）。
+        /// <para>
+        /// 原来 `Fail(string.Format("{0} 阶段超时", Phase))` 直接把枚举名拼进错误文案，
+        /// 后台就显示成 `Logging 阶段超时` / `Entering 阶段超时`。
+        /// </para>
+        /// </summary>
+        private static string PhaseText(BotPhase phase)
+        {
+            switch (phase)
+            {
+                case BotPhase.Offline: return "离线";
+                case BotPhase.Connecting: return "连接";
+                case BotPhase.WaitJoin: return "等待加入";
+                case BotPhase.Logging: return "登录";
+                case BotPhase.Entering: return "进入地图";
+                case BotPhase.Online: return "在线";
+                case BotPhase.Stopping: return "下线";
+                case BotPhase.Broken: return "故障";
+                default: return "未知";
+            }
         }
 
         private void Fail(string reason)

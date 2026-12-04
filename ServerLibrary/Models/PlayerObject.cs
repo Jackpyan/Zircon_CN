@@ -2819,6 +2819,21 @@ namespace Server.Models
             Stats[Stat.MinDC] = stat.MinDC;
             Stats[Stat.MaxDC] = stat.MaxDC;
 
+            // D 方案（2026-11-30 用户定案）：**基础破坏力均值作为「强度」**。
+            //
+            // 背景：`DamageItem` 的耐久损耗概率是 `1 / Stats[Stat.Strength]`（武器）、
+            // `(1/3) / Stats[Stat.Strength]`（其它装备），而全服**没有任何地方给玩家赋值 Strength**
+            // → 恒为 0 → `Random.Next(0)=0` → `>0` 恒 false → **每次判定 100% 掉耐久**。
+            // 实测冰棱锥 8 小时头盔从 5088 掉到 2595（-49%），与"每次必掉"吻合。
+            //
+            // 用「基础破坏力（不含装备）的均值」映射成强度：
+            //   Lv1 ≈1｜Lv28 道士 3 / 战士 4｜Lv50 道士 6 / 战士 9｜Lv70 13｜Lv90 11~36（夹到 30）
+            // 上下限：≥1（避免回到 100%），≤30（避免战士/刺客 80 级 MaxDC 跳到 56 导致永不磨损）。
+            //
+            // 注意：`AddBaseStats` 在 `RefreshStats` 里被 `Stats.Clear()` 之后调用，
+            // 后续装备/武器强化的 `Stat.Strength` 会在其上叠加，所以这里直接赋值是安全的。
+            Stats[Stat.Strength] = Math.Clamp((stat.MinDC + stat.MaxDC) / 2, 1, 30);
+
             Stats[Stat.MinMC] = stat.MinMC;
             Stats[Stat.MaxMC] = stat.MaxMC;
 
@@ -9186,6 +9201,19 @@ namespace Server.Models
 
             if ((item.Flags & UserItemFlags.Marriage) == UserItemFlags.Marriage) return false;
 
+            // 耐久损耗概率（2026-11-30 改造）：
+            //   武器   = 1 / 强度
+            //   其它   = 1 / (3 × 强度)      ← 武器是其它装备的 3 倍
+            // 强度由 `AddBaseStats` 按「基础破坏力均值」赋值（夹在 1~30）。
+            //
+            // 原来用整数随机 `Random.Next(Strength) > 0` 判跳过，强度为 0 时
+            // `Next(0)=0` → 恒不跳过 → **100% 掉耐久**（现场装备掉得飞快的原因）。
+            // 现在改成浮点概率，并乘上后台的「装备耐久消耗调整」倍率：
+            //   Config.DurabilityLossPercent = 0 → ×1；+100 → ×2；-100 → ×0.5。
+            int strength = Math.Max(1, Stats[Stat.Strength]);
+
+            double chance;
+
             switch (item.Info.ItemType)
             {
                 case ItemType.Nothing:
@@ -9194,13 +9222,26 @@ namespace Server.Models
                 case ItemType.Amulet:
                 case ItemType.Scroll:
                     return false;
+
                 case ItemType.Weapon:
-                    if (SEnvir.Random.Next(Stats[Stat.Strength]) > 0) return false;
+                    chance = 1.0 / strength;
                     break;
+
                 default:
-                    if (SEnvir.Random.Next(3) == 0 && SEnvir.Random.Next(Stats[Stat.Strength]) > 0) return false;
+                    chance = 1.0 / (3.0 * strength);
                     break;
             }
+
+            // 后台倍率：仅假人生效时，真人固定 ×1（保持原版手感）。
+            bool applyMultiplier = !Config.DurabilityLossPercentBotOnly || Bot != null;
+
+            if (applyMultiplier && Config.DurabilityLossPercent != 0)
+                chance *= Math.Pow(2, Config.DurabilityLossPercent / 100.0);
+
+            if (chance <= 0) return false;
+            if (chance > 1) chance = 1;
+
+            if (SEnvir.Random.NextDouble() >= chance) return false;
 
             item.CurrentDurability = Math.Max(0, item.CurrentDurability - rate);
 
@@ -11015,13 +11056,36 @@ namespace Server.Models
         /// 药是消耗品，存进仓库等于白存，还得手动搬出来。
         /// </para>
         /// </summary>
-        private static bool 背包保护(UserItem item)
+        private static bool 背包保护(UserItem item, bool botMode)
         {
             if (item?.Info == null) return false;
 
+            // 卷 / 符 / 毒：无论谁，永远保留
             if (不纳入回收(item)) return true;
 
-            return 是蓝红药(item);
+            if (!是蓝红药(item)) return false;
+
+            // 真人：所有红蓝药都保留（保持原行为）
+            if (!botMode) return true;
+
+            // P106（2026-12-02 生产实测）：**假人只保留零负重药（丸类）**。
+            //
+            // 现场（卫漪 39 级战士，后台截图）：
+            //   背包里 `魔法药 ×557`（Weight 1）= **负重 557/557 顶满上限**
+            //   而 `生命丸（II）×750`（Weight 0）零负重。
+            //
+            // 死锁链条：
+            //   负重满 → `TryBuyPotions` 的 `byWeight = capacity / Weight = 0` → 一瓶买不到
+            //     → 本方法保护所有红蓝药 → 旧药卖不掉
+            //       → 负重永远满 → **1.5 小时没补给成功**
+            //
+            // 丸类（生命丸/魔法丸）`Weight = 0`、堆叠 750，**完全不占负重**；
+            // `Config.BotRestockPreferZeroWeight = true` 时补给会优先买丸类。
+            // 所以假人只留零负重药，有重量的普通药（金创药/魔法药）一律卖掉腾负重。
+            //
+            // 安全性：丸类与普通药恢复量完全对应（40/70/110/170/250 都有丸类版本）；
+            // 某城药店若没丸类，`FindPotionGood` 的退路会买回普通药 —— 不死锁，只是多花金币。
+            return item.Info.Weight == 0;
         }
 
         /// <summary>
@@ -11169,8 +11233,9 @@ namespace Server.Models
 
                 bagItems++;
 
-                // 3-1 背包保护：回城卷/符/毒药 + 所有红蓝药 —— 不卖也不存仓，原样留背包
-                if (背包保护(item)) { skippedProtected++; continue; }
+                // 3-1 背包保护：回城卷/符/毒药永远保留；
+                //     红蓝药：真人全留，假人只留零负重丸类（P106，见方法注释）
+                if (背包保护(item, botMode)) { skippedProtected++; continue; }
 
                 // 不可售：绑定/锁定/垃圾/结婚
                 if (IsSellBlocked(item.Flags)) continue;
@@ -11190,7 +11255,16 @@ namespace Server.Models
                 }
 
                 // 未勾选的可售物品 → 出售
-                long price = (long)(item.Info.Price * Config.OneKeySellMultiplier);
+                //
+                // P101（2026-12-02 生产实测）：**改用引擎标准收购价，并乘上数量**。
+                //
+                // 原来是 `item.Info.Price * OneKeySellMultiplier` —— **只算单件价、完全没乘 Count**，
+                // 于是 100 个肉只给 1 个的钱，比商人收购少 100 倍。
+                // 现场假人挖取物（肉/矿石）全是堆叠的，金币收入因此严重偏低。
+                //
+                // 现在用 `item.Price(count)`（与商人收购同一套公式：含耐久折算、属性加成、
+                // SaleBonus、`Info.SellRate`），再乘上后台可调的 `OneKeySellMultiplier`。
+                long price = (long)(item.Price(item.Count) * Config.OneKeySellMultiplier);
                 if (price <= 0) { skippedNoPrice++; continue; }
 
                 goldAdded += price;

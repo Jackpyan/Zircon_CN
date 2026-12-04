@@ -1,4 +1,4 @@
-using Library;
+﻿using Library;
 using Server.Envir;
 using System;
 using System.Collections.Generic;
@@ -74,19 +74,54 @@ namespace Server.Bots
         /// <summary>每次补给顺路买多少张回城卷（0 = 不买）。</summary>
         public int RestockBuyTownScroll { get; private init; }
 
-        /// <summary>
-        /// 假人补给药水需求等级（回收功能蓝红药适配）。
-        /// 假人 OneKeySell 时作为 potionLevel 传入：等级 ≥ 此值的蓝红药保留，低于的出售。
-        /// 0 = 不启用药品特殊规则（蓝红药按保留清单判定）。
-        /// </summary>
-        public int RestockPotionLevel { get; private init; }
-
         public int LevelCap { get; private init; }
         public int LogLevel { get; private init; }
         public int MaxFailures { get; private init; }
 
         /// <summary>允许练级的地图 Index 集合，空集合 = 不限制。</summary>
         public HashSet<int> HuntMaps { get; private init; } = new HashSet<int>();
+
+        /// <summary>
+        /// 职业配额比例，**按 <see cref="MirClass"/> 值索引**（0 战士 / 1 法师 / 2 道士 / 3 刺客）。
+        /// <para>
+        /// 配置串「战士:刺客:道士:法师」在这里换序落位：0←战士、3←刺客、2←道士、1←法师。
+        /// <c>null</c> = 不限制。
+        /// </para>
+        /// </summary>
+        public int[] ClassRatio { get; private init; }
+
+        /// <summary>
+        /// 解析「战士:刺客:道士:法师」比例串（2026-11-30）。
+        /// <para>分隔符支持 <c>:</c> <c>,</c> <c>|</c>；负数按 0；不足 4 段按 0 补；
+        /// 全 0 / 解析失败 / 空串 → 返回 <c>null</c>（不限制）。</para>
+        /// </summary>
+        private static int[] ParseClassRatio(string text)
+        {
+            if (string.IsNullOrWhiteSpace(text)) return null;
+
+            string[] parts = text.Split(new[] { ':', ',', '|' }, StringSplitOptions.None);
+
+            int[] input = new int[4];
+
+            for (int i = 0; i < 4 && i < parts.Length; i++)
+            {
+                if (!int.TryParse(parts[i].Trim(), out int value)) return null;
+
+                input[i] = Math.Max(0, value);
+            }
+
+            if (input[0] + input[1] + input[2] + input[3] <= 0) return null;
+
+            // 配置顺序是「战士:刺客:道士:法师」，内部按 MirClass 值索引。
+            int[] byClass = new int[4];
+
+            byClass[(int)MirClass.Warrior] = input[0];
+            byClass[(int)MirClass.Assassin] = input[1];
+            byClass[(int)MirClass.Taoist] = input[2];
+            byClass[(int)MirClass.Wizard] = input[3];
+
+            return byClass;
+        }
 
         public static BotOptions FromConfig()
         {
@@ -126,13 +161,13 @@ namespace Server.Bots
                 TopSlowMinLevel = Math.Clamp(Config.BotTopSlowMinLevel, 1, Globals.MaxExperienceLevel),
                 TopHoldMinutes = Math.Max(1, Config.BotTopHoldMinutes),
                 TopSlowMinutes = Math.Max(1, Config.BotTopSlowMinutes),
+                ClassRatio = ParseClassRatio(Config.BotClassRatio),
                 RebirthMinLevel = Math.Clamp(Config.BotRebirthMinLevel, 1, Globals.MaxExperienceLevel),
                 RebirthMaxLevel = Math.Clamp(Config.BotRebirthMaxLevel, 1, Globals.MaxExperienceLevel),
                 RestockPotionLow = Math.Max(0, Config.BotRestockPotionLow),
                 RestockBuyRed = Math.Max(0, Config.BotRestockBuyRed),
                 RestockBuyBlue = Math.Max(0, Config.BotRestockBuyBlue),
                 RestockBuyTownScroll = Math.Max(0, Config.BotRestockBuyTownScroll),
-                RestockPotionLevel = Math.Max(0, Config.BotRestockPotionLevel),
                 LevelCap = Math.Max(0, Config.BotLevelCap),
                 LogLevel = Config.BotLogLevel,
                 MaxFailures = Math.Max(1, Config.BotMaxFailures),

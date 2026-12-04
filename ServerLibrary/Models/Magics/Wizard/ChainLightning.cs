@@ -63,9 +63,11 @@ namespace Server.Models.Magics
                 {
                     var cells = CurrentMap.GetCells(location, 0, 1);
 
+                    if (cells == null) continue;
+
                     foreach (var cell in cells)
                     {
-                        if (cell.Objects == null) continue;
+                        if (cell == null || cell.Objects == null) continue;
 
                         if (previousLocations.Contains(cell.Location)) continue;
 
@@ -93,8 +95,23 @@ namespace Server.Models.Magics
 
         public override void MagicComplete(params object[] data)
         {
-            List<Point> locations = (List<Point>)data[1];
-            List<Point> previousLocations = (List<Point>)data[2];
+            // P123（2026-12-02 生产实测）：**空值保护**。
+            //
+            // 现场 `Errors.txt`（21:25:21，来源=主循环 EnvirLoop）：
+            //   NullReferenceException at ChainLightning.MagicComplete
+            // 假人频繁施法 + 目标/地图在延迟动作（600ms / 200ms）期间消失就会触发：
+            //   · `data` 长度不足（动作被截断）
+            //   · `locations` 为 null（`ChainLightningStart` 没加进队列）
+            //   · `CurrentMap` 为 null（玩家换图/下线，延迟动作还在队列里）
+            // 主循环异常会中断当帧剩余逻辑（虽然被捕获写 Errors.txt），必须挡住。
+            if (data == null || data.Length < 5) return;
+
+            List<Point> locations = data[1] as List<Point>;
+            List<Point> previousLocations = data[2] as List<Point>;
+
+            if (locations == null || previousLocations == null) return;
+            if (CurrentMap == null || Player == null) return;
+
             bool primary = (bool)data[3];
             int powerDivisor = (int)data[4];
 
@@ -104,7 +121,9 @@ namespace Server.Models.Magics
             {
                 var cell = CurrentMap.GetCell(location);
 
-                if (cell.Objects == null) continue;
+                // P129（2026-12-03 生产实测）：`GetCell` 可能返回 null（坐标越界/地图已卸载），
+                // 上一版只判了 `CurrentMap` 和 `data`，漏了这里 → 08:41 又报一次 NRE。
+                if (cell == null || cell.Objects == null) continue;
 
                 foreach (var ob in cell.Objects)
                 {

@@ -144,6 +144,25 @@ namespace Server.Envir
         public static int DropDistance { get; set; } = 5;
         public static int DropLayers { get; set; } = 5;
         public static int TorchRate { get; set; } = 10;
+
+        /// <summary>
+        /// 装备耐久消耗调整（%，2026-11-30 用户定案）。
+        /// <para>
+        /// 0 = 基准；<b>+100 = 比基准快一倍</b>（掉耐久概率 ×2）；<b>-100 = 比基准慢一倍</b>（×0.5）。
+        /// 正值消耗更快、负值消耗更慢，倍率按 <c>2^(值/100)</c> 计算。
+        /// </para>
+        /// <para>
+        /// 作用点在 <see cref="Models.PlayerObject.DamageItem"/> 的概率判定上，
+        /// 所以覆盖全部耐久损耗路径（攻击 / 受击 / 挖矿 / 钓鱼 / 驯马 / 火把）。
+        /// </para>
+        /// </summary>
+        public static int DurabilityLossPercent { get; set; } = 0;
+
+        /// <summary>
+        /// 耐久消耗调整是否<b>只对假人生效</b>（2026-11-30 用户定案）。
+        /// <para>true = 只有假人吃 <see cref="DurabilityLossPercent"/>，真人保持基准；false = 所有人。</para>
+        /// </summary>
+        public static bool DurabilityLossPercentBotOnly { get; set; } = true;
         public static int MaxGemPurity { get; set; } = 100;
         public static TimeSpan SpecialRepairDelay { get; set; } = TimeSpan.FromHours(8);
         public static int MaxLuck { get; set; } = 7;
@@ -221,6 +240,20 @@ namespace Server.Envir
         public static bool BotEnabled { get; set; } = false;
         /// <summary>目标在线人数（真人在线 + 假人在线）。水位 = 目标 - 真人数，夹在 Min/Max 之间。</summary>
         public static int BotTargetOnline { get; set; } = 30;
+
+        /// <summary>
+        /// 假人职业比例（2026-11-30 用户定案）。格式「战士:刺客:道士:法师」，默认 <c>1:1:2:2</c>。
+        /// <para>
+        /// 某一职业的**在线数**达到「目标在线数 × 该职业占比」后，跳过该职业的后续上线，
+        /// 直到 4 职业总数达到目标在线数为止。配额按 <c>BotRoster.EffectiveTarget</c> 算
+        /// （已含夜间缩水 + 真人挤占 + 熔断压制）。
+        /// </para>
+        /// <para>
+        /// 留空 / 格式错误 / 全 0 = **不限制**（保持旧行为）。
+        /// 若某职业号不足导致配额填不满，调度器会「放开配额补位」并打 Warn 日志。
+        /// </para>
+        /// </summary>
+        public static string BotClassRatio { get; set; } = "1:1:2:2";
         public static int BotMinOnline { get; set; } = 0;
         public static int BotMaxOnline { get; set; } = 30;
         /// <summary>每轮调度最多新增/下线几个假人（避免同一帧 30 个登录把主循环卡死）。</summary>
@@ -462,22 +495,17 @@ namespace Server.Envir
         public static int BotGuildMinLevel { get; set; } = 30;
 
         /// <summary>
-        /// 建会时额外买多少「成员格」（每格 100 万金币）。
+        /// **建会人数上限**（后台文案，P105 2026-12-02 用户定案）。
         /// <para>
-        /// 成员上限 = 10 + 这个值。默认 20 → **30 个位置/会**（20 假人 + 10 真人位），
-        /// 建会成本 = 750 万 + 20 × 100 万 = **2750 万**（见 <see cref="BotGuildGrantGold"/>）。
+        /// 建会时买多少「成员格」（每格 100 万金币），引擎的
+        /// <c>MemberLimit = 10 + 这个值</c>。默认 20 → **30 个位置/会**。
+        /// </para>
+        /// <para>
+        /// 建会金币**不再用固定注资额**（原 <c>BotGuildGrantGold</c> 已删）：
+        /// 建会前一步按「建会成本 + 500 万缓冲」自动补差额，见 <c>BotSocial.CreateGuild</c>。
         /// </para>
         /// </summary>
         public static int BotGuildMembers { get; set; } = 20;
-
-        /// <summary>
-        /// 建会注资上限（金币）。0 = 不注资（假人只能靠自己攒，基本建不起来）。
-        /// <para>
-        /// 建会要 750 万，假人靠打怪攒不现实，所以这里允许一次性补差额。
-        /// <b>这是往经济里注水</b>：两个会约 2500 万，开之前先想清楚。
-        /// </para>
-        /// </summary>
-        public static long BotGuildGrantGold { get; set; } = 27500000;
 
         /// <summary>
         /// 每个假人行会最多放几个**假人**（2026-11-22）。
@@ -851,18 +879,11 @@ namespace Server.Envir
         /// </summary>
         public static double OneKeySellMultiplier { get; set; } = 1.0;
 
-        /// <summary>
-        /// 假人补给药水需求等级（回收功能蓝红药适配，2026-11-22）。
-        /// 假人 OneKeySell 时作为 potionLevel 传入：等级 ≥ 此值的蓝红药保留，低于的出售。
-        /// <para>
-        /// <b>默认 1 = 保留所有蓝红药</b>（2026-11-22 晚调整）。
-        /// 原来默认 0 表示「不启用药品特殊规则」，而 0 会让 `蓝红药保留` 恒为 false ——
-        /// 假人每轮补给会把身上的红蓝药**全部一键卖掉再买回来**：
-        /// 买价高于卖价（×OneKeySellMultiplier）→ 净亏差价；金币不够时买不回来 → 裸奔打怪。
-        /// 设 1 后「等级 ≥ 1 的药」全部保留，等价于「药不参与回收」。
-        /// </para>
-        /// </summary>
-        public static int BotRestockPotionLevel { get; set; } = 1;
+        // P101（2026-12-02 用户定案）：**删除 `BotRestockPotionLevel`（药品保留等级）**。
+        //
+        // 它原本用于「OneKeySell 时按等级卖掉低级的红蓝药」，但 `背包保护` 早已
+        // 无条件保留**所有**红蓝药 + 卷/符/毒 —— 参数传进去也从不生效（`蓝红药保留` 无调用点）。
+        // 后台那个「药品保留等级」输入框是死设置，删掉避免误导。
 
         /// <summary>
         /// 假人金币援助开关（2026-11-22）。**只对假人有效**，真人玩家完全不受影响。

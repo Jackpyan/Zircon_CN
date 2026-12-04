@@ -8,9 +8,10 @@ namespace Server.Models.AutoPath
 {
     internal static class AutoPathLogger
     {
-        public static void Started(MapObject actor, MapInfo sourceMap, Point source, MapInfo destinationMap, Point destination)
+        public static void Started(MapObject actor, MapInfo sourceMap, Point source, MapInfo destinationMap, Point destination,
+            string caller = "")
         {
-            Log("STARTED", actor, sourceMap, source, destinationMap, destination);
+            Log("STARTED", actor, sourceMap, source, destinationMap, destination, caller);
         }
 
         public static void Ended(MapObject actor, MapInfo sourceMap, Point source, MapInfo destinationMap, Point destination)
@@ -29,6 +30,9 @@ namespace Server.Models.AutoPath
         /// </summary>
         public static void Stopped(MapObject actor, MapInfo destinationMap, Point destination, Point current, MapInfo currentMap, long elapsedMs, int remaining)
         {
+            // 2026-12-01：假人 60 秒折叠一次（见 AllowBotLog 的说明）。
+            if (!AllowBotLog(actor, "STOPPED")) return;
+
             string where = currentMap == null ? "未知地图" : GetMapDescription(currentMap);
 
             SEnvir.Log($"[AUTO PATH STOPPED] {GetActorDescription(actor)} 用时 {elapsedMs / 1000d:F1}s，" +
@@ -44,6 +48,9 @@ namespace Server.Models.AutoPath
         /// </summary>
         public static void Progress(MapObject actor, MapInfo destinationMap, Point destination, Point current, MapInfo currentMap, long elapsedMs, int remaining, int stallCount)
         {
+            // 2026-12-01：假人 60 秒折叠一次（见 AllowBotLog 的说明）。
+            if (!AllowBotLog(actor, "TRACE")) return;
+
             string where = currentMap == null ? "未知地图" : GetMapDescription(currentMap);
 
             SEnvir.Log($"[AUTO PATH TRACE] {GetActorDescription(actor)} 已走 {elapsedMs / 1000d:F1}s，" +
@@ -107,9 +114,62 @@ namespace Server.Models.AutoPath
                        (count > 1 ? $"（此前同类失败 {count - 1} 次已折叠）" : ""));
         }
 
-        private static void Log(string status, MapObject actor, MapInfo sourceMap, Point source, MapInfo destinationMap, Point destination)
+        /// <summary>
+        /// 假人的自动寻路日志节流（2026-12-01 日志治理）。
+        /// <para>
+        /// 部署 BotLogLevel=1 之后实测：假人自己的 BotLog 降到 3 行/秒，
+        /// 而 <b>AutoPath 日志变成第一大头</b>（TRACE 2.75 行/秒 + STARTED/STOPPED/ENDED 2 行/秒）。
+        /// 原因：假人每几分钟就重启一次寻路，每次一对 STARTED/ENDED，
+        /// 而 TRACE 是每 10 秒一条 —— 100 个假人同时在跨图就是每秒十几行。
+        /// </para>
+        /// <para>
+        /// 这些日志是给**真人**排查用的（真人不会几分钟重启一次寻路），
+        /// 对假人按 60 秒折叠即可：真出现「假人寻路异常」，BotLog 那边有
+        /// 「跨图进行中 / 赶路无进展 / 走不到刷怪点」更贴题的记录。
+        /// </para>
+        /// </summary>
+        private const int BotPathLogIntervalMs = 60000;
+
+        /// <summary>节流表安全上限（key 带角色名，不设上限会随人数增长）。</summary>
+        private const int BotPathLogKeyLimit = 500;
+
+        private static readonly Dictionary<string, long> BotPathLogTicks = new Dictionary<string, long>();
+
+        /// <summary>这个对象是不是假人（假人 = 挂了 BotBrain 的 PlayerObject）。</summary>
+        private static bool IsBot(MapObject actor)
         {
-            SEnvir.Log($"[AUTO PATH {status}] {GetActorDescription(actor)} from {GetMapDescription(sourceMap)} ({source.X}, {source.Y}) to {GetMapDescription(destinationMap)} ({destination.X}, {destination.Y}).");
+            return actor is PlayerObject player && player.Bot != null;
+        }
+
+        /// <summary>
+        /// 假人日志节流：同一个「角色 + 类别」60 秒内只放行一次。
+        /// </summary>
+        /// <param name="actor">日志主体。</param>
+        /// <param name="category">日志类别（STARTED / ENDED / STOPPED），同类才互相压制。</param>
+        /// <returns>true = 这次可以打（或不是假人，一律放行）。</returns>
+        private static bool AllowBotLog(MapObject actor, string category)
+        {
+            if (!IsBot(actor)) return true;
+
+            string key = (actor.Name ?? "?") + "|" + category;
+            long now = Environment.TickCount64;
+
+            if (BotPathLogTicks.TryGetValue(key, out long tick) && now - tick < BotPathLogIntervalMs)
+                return false;
+
+            if (BotPathLogTicks.Count > BotPathLogKeyLimit) BotPathLogTicks.Clear();
+
+            BotPathLogTicks[key] = now;
+
+            return true;
+        }
+
+        private static void Log(string status, MapObject actor, MapInfo sourceMap, Point source, MapInfo destinationMap, Point destination,
+            string _caller = "")
+        {
+            if (!AllowBotLog(actor, status)) return;
+
+            SEnvir.Log($"[AUTO PATH {status}] {GetActorDescription(actor)} from {GetMapDescription(sourceMap)} ({source.X}, {source.Y}) to {GetMapDescription(destinationMap)} ({destination.X}, {destination.Y}).{(_caller.Length > 0 ? " caller=" + _caller : string.Empty)}");
         }
 
         private static string GetActorDescription(MapObject actor)

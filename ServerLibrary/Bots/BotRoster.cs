@@ -308,6 +308,14 @@ namespace Server.Bots
             BotMetrics.Reset();
             BotBreaker.Clear();
 
+            // L1（2026-12-01）：日志去重窗口也要清 —— 否则重启后第一批 Debug 日志
+            // 会因为「上一轮 30 秒内打过同样的」被吞掉，看起来像日志丢了。
+            BotLog.ResetDedup();
+
+            // B3（2026-12-01）：刷怪点按地图分组的索引也要失效 ——
+            // System.db 重载后地图/刷怪区可能变了，不重建会拿旧索引推进到已不存在的位置。
+            BotBrain.InvalidateAdvanceGoalCache();
+
             // 生效目标与夜间标记同理：调度器没跑过之前页面不该显示上一轮的目标。
             EffectiveTarget = 0;
             _nightActive = false;
@@ -389,6 +397,18 @@ namespace Server.Bots
                 return _options;
             }
         }
+
+        /// <summary>
+        /// 全局配置快照（每秒重建一次），供 <see cref="BotBrain"/> 直接复用。
+        /// <para>
+        /// <b>B2（2026-12-01 性能优化）</b>：原来每个 BotBrain 每 5 秒各调一次
+        /// <see cref="BotOptions.FromConfig"/>，100 个假人 = 每秒 20 次
+        /// （每次 new 50 多字段对象 + 拆 188 项 BotHuntMaps）。
+        /// 现在只有这一份缓存，假人直接读。
+        /// </para>
+        /// <para>永远不会返回 null（懒加载）；后台改配置走 <see cref="InvalidateOptions"/> 立刻生效。</para>
+        /// </summary>
+        public static BotOptions SharedOptions => Options;
 
         /// <summary>
         /// 后台改过 Bots 配置后调用：下一帧立刻用新值（不调的话最多滞后 1 秒）。
@@ -493,6 +513,9 @@ namespace Server.Bots
             // 放在 RebuildSnapshot 之前 —— 同一秒里快照读到的上限就是压过之后的，
             // 否则页面会先显示「目标 30」再跳到「目标 12」，看着像抖了一下。
             BotBreaker.Evaluate(OnlineCount);
+
+            // P5（2026-12-01）：职业在线数 / 配额也在这里算好，后台直接读字段。
+            RefreshClassStats(Options);
 
             RebuildSnapshot();
         }
@@ -615,6 +638,11 @@ namespace Server.Bots
         {
             int spawned = 0;
 
+            // 职业配额（2026-11-30 用户定案）：按「目标 × 比例」限制每个职业的在线数。
+            int[] onlineByClass = CountOnlineByClass();
+            int[] quota = BuildClassQuota(EffectiveTarget, options.ClassRatio);
+
+            // ---- 第一轮：严格按配额 ----
             foreach (BotSession session in Sessions)
             {
                 if (spawned >= count) break;
@@ -623,8 +651,45 @@ namespace Server.Bots
                 if (session.Phase != BotPhase.Offline) continue;
                 if (!session.Enabled) continue;
 
+                // 老号用缓存下来的真实职业；新号还没登录过 → 用名单里的职业（建号时会按它创建）。
+                int cls = (int)session.EffectiveClass;
+
+                // 该职业已满额 → 跳过，让后面别的职业先上。
+                if (quota != null && cls >= 0 && cls < quota.Length && onlineByClass[cls] >= quota[cls])
+                    continue;
+
                 session.Begin(options);
+                onlineByClass[cls]++;
                 spawned++;
+            }
+
+            // ---- 第二轮：配额把人都挡光了，但总数还没到目标 → 放开配额补位 ----
+            //
+            // 用户定案（2026-11-30）：配额卡住导致总数上不去时必须补位，否则某职业号不足
+            //（被关号 / 建号失败）时会永远到不了目标在线数。
+            if (quota != null && spawned < count)
+            {
+                int totalOnline = 0;
+
+                foreach (int n in onlineByClass) totalOnline += n;
+
+                if (totalOnline < EffectiveTarget)
+                {
+                    foreach (BotSession session in Sessions)
+                    {
+                        if (spawned >= count) break;
+                        if (session.Phase != BotPhase.Offline) continue;
+                        if (!session.Enabled) continue;
+
+                        session.Begin(options);
+                        onlineByClass[(int)session.EffectiveClass]++;
+                        spawned++;
+
+                        BotLog.SystemWarn(string.Format(
+                            "职业配额已满，放开限制补位：{0}（{1}）",
+                            session.Profile.Tag, session.Profile.Class));
+                    }
+                }
             }
 
             // 拉起成功 → 下一帧就得让 Session 步进。
@@ -633,6 +698,125 @@ namespace Server.Bots
             if (spawned > 0) _anySessionBusy = true;
 
             return spawned;
+        }
+
+        /// <summary>
+        /// 当前在线假人按职业计数（按 <see cref="MirClass"/> 值索引）。
+        /// <para>
+        /// **优先用角色真实职业**（<c>Player.Class</c>），拿不到才退回 <c>Profile.Class</c>。
+        /// 原因：改 names.txt 不会给已建好的角色改名/改职业（设计如此），
+        /// 老号的实际职业和名单里的职业可能对不上 —— 只按 Profile 数会把配额算错。
+        /// </para>
+        /// </summary>
+        private static int[] CountOnlineByClass()
+        {
+            int[] counts = new int[4];
+
+            foreach (BotSession session in Sessions)
+            {
+                if (!session.IsOnline) continue;
+
+                // 优先取角色真实职业（Character.Class），并缓存到 LastClass 供后续配额判定用。
+                MirClass cls = session.Character?.Class
+                               ?? session.Brain?.Player?.Class
+                               ?? session.Profile.Class;
+
+                session.NoteRealClass(cls);
+
+                int index = (int)cls;
+
+                if (index >= 0 && index < counts.Length) counts[index]++;
+            }
+
+            return counts;
+        }
+
+        /// <summary>
+        /// 按「目标在线数 × 职业比例」算配额（2026-11-30）。
+        /// <para>
+        /// 先全部向下取整，再把剩余名额按小数部分从大到小补 1，**保证 <c>quota.Sum() == target</c>**。
+        /// 例：target=31、比例 1:1:2:2 → 5/5/10/11（道士余数最大，多拿 1 个）。
+        /// </para>
+        /// <returns>按 <see cref="MirClass"/> 值索引的配额；<c>null</c> = 不限制。</returns>
+        /// </summary>
+        private static int[] BuildClassQuota(int target, int[] ratio)
+        {
+            if (ratio == null || ratio.Length < 4 || target <= 0) return null;
+
+            int sum = 0;
+
+            foreach (int r in ratio) sum += r;
+
+            if (sum <= 0) return null;
+
+            int[] quota = new int[4];
+            double[] frac = new double[4];
+            int used = 0;
+
+            for (int i = 0; i < 4; i++)
+            {
+                double exact = (double)target * ratio[i] / sum;
+
+                quota[i] = (int)Math.Floor(exact);
+                frac[i] = exact - quota[i];
+                used += quota[i];
+            }
+
+            for (int k = used; k < target; k++)
+            {
+                int best = -1;
+
+                for (int i = 0; i < 4; i++)
+                {
+                    if (frac[i] < 0) continue;
+                    if (best < 0 || frac[i] > frac[best]) best = i;
+                }
+
+                if (best < 0) break;
+
+                quota[best]++;
+                frac[best] = -1;
+            }
+
+            return quota;
+        }
+
+        // ============================================================
+        // P5（2026-12-01 性能优化）：职业在线数 / 配额改为每秒算一次、后台只读字段。
+        //
+        // 原来有两个属性 `ClassOnline` / `ClassQuota`，是「后台每读一次就算一遍」：
+        //   · ClassOnline → 遍历 100 个 Session（还带 NoteRealClass 副作用）
+        //   · ClassQuota  → BotOptions.FromConfig()：new 一个 50 多字段对象 +
+        //                   ParseClassRatio 拆串 + ParseIndexes 拆 188 项 BotHuntMaps
+        // 后台页面每 2 秒刷一次、多开页面就多算几份 —— 与 2026-11-13 那个
+        // 「假人段开销 68.8%」是同一类问题（每帧/每次现算配置），只是这次在后台线程上。
+        //
+        // 现在在 ProcessSecondTick（游戏线程，每秒一次）算好存字段，后台零成本读。
+        // **旧的两个现算属性已删除** —— 留着迟早有人再用回去。
+        // ============================================================
+
+        private static int[] _classOnline = new int[4];
+        private static int[] _classQuota;
+
+        /// <summary>每秒刷新一次的职业在线数（**只读，调用方不要修改**）。</summary>
+        public static int[] ClassOnlineCached => _classOnline;
+
+        /// <summary>每秒刷新一次的职业配额（**只读**），<c>null</c> = 未启用配额。</summary>
+        public static int[] ClassQuotaCached => _classQuota;
+
+        private static void RefreshClassStats(BotOptions options)
+        {
+            _classOnline = CountOnlineByClass();
+
+            try
+            {
+                _classQuota = BuildClassQuota(EffectiveTarget, options?.ClassRatio);
+            }
+            catch
+            {
+                // 配额算不出来不该影响主循环 —— 页面显示「未启用配额」即可。
+                _classQuota = null;
+            }
         }
 
         private static int TryDespawn(int count)
@@ -659,18 +843,27 @@ namespace Server.Bots
 
         private static void RebuildSnapshot()
         {
-            RealPlayerCount = SEnvir.Connections.Count(x => !x.IsBot && x.Stage == GameStage.Game);
-
-            BotSnapshot[] items = Sessions.Select(ToSnapshot).ToArray();
-            BotTotals totals = BuildTotals(items);
-
-            lock (SnapshotSync)
+            // P69②（2026-11-30）：**整批包一层**。停服 / 掉线时 `PlayerObject` 可能处于半销毁状态，
+            // 单个假人抛异常不该让整批快照刷不出来（原来会冒到 `EnvirLoop`，写一条 Errors.txt）。
+            try
             {
-                _snapshot = items;
-                _totals = totals;
-            }
+                RealPlayerCount = SEnvir.Connections.Count(x => !x.IsBot && x.Stage == GameStage.Game);
 
-            LogTotals(totals);
+                BotSnapshot[] items = Sessions.Select(ToSnapshot).ToArray();
+                BotTotals totals = BuildTotals(items);
+
+                lock (SnapshotSync)
+                {
+                    _snapshot = items;
+                    _totals = totals;
+                }
+
+                LogTotals(totals);
+            }
+            catch (Exception ex)
+            {
+                BotLog.Warn(0, "快照刷新失败（本批跳过）：" + ex.Message);
+            }
         }
 
         /// <summary>
@@ -997,10 +1190,11 @@ namespace Server.Bots
 
             int magicAfter = BotSkills.KnownCount(player);
 
-            // 关键技能：法师看火球术（7 级），道士看灵魂火符（13 级）。没有就说明补技能没生效。
-            MagicType key = player.Class == MirClass.Taoist ? MagicType.ExplosiveTalisman : MagicType.FireBall;
+            // 关键技能：法师火球术（7 级）/ 道士灵魂火符（13 级）/
+            // 战士刺杀剑术（19 级）/ 刺客出血（20 级）。没有就说明补技能没生效。
+            MagicType key = BotSkills.KeyMagicOf(player.Class);
 
-            bool hasKey = player.Class != MirClass.Warrior && player.GetMagic(key, out MagicObject _);
+            bool hasKey = player.GetMagic(key, out MagicObject _);
 
             string detail = string.Format("目标 Lv{0}，等级 {1}→{2}，技能 {3}→{4}，{5} {6}",
                 targetLevel, levelBefore, player.Level, magicBefore, magicAfter, key, hasKey ? "已学" : "未学");
@@ -1101,7 +1295,18 @@ namespace Server.Bots
                     break;
             }
 
-            string leaderName = team.Leader?.Player?.Name ?? "-";
+            // P69①（2026-11-30）：**不能直接取 `Player.Name`**。
+            // `PlayerObject.Name` 的实现是 `get { return Character.CharacterName; }`，
+            // 停服时 `Character` 先被清空、主循环还在刷快照 → `Character.CharacterName` 直接 NRE。
+            // 现场 2026-11-29 12:37:26（点「停止服务器」那一刻）：
+            //   EnvirLoop → BotRoster.RebuildSnapshot → ToSnapshot → BuildTeamText → PlayerObject.get_Name
+            // 先判 `Character` 是否还在，再取名字。
+            string leaderName = "-";
+
+            PlayerObject leaderPlayer = team.Leader?.Player;
+
+            if (leaderPlayer?.Character != null)
+                leaderName = leaderPlayer.Character.CharacterName ?? "-";
 
             detail = string.Format("队伍 T{0}｜{1} 人｜队长 {2}｜本人：{3}",
                 team.Number, count, leaderName, roleFull);

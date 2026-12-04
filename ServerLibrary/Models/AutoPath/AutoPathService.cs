@@ -60,7 +60,8 @@ namespace Server.Models.AutoPath
         {
         }
 
-        public bool TryStart(PlayerObject player, MapInfo map, Point point)
+        public bool TryStart(PlayerObject player, MapInfo map, Point point,
+            [System.Runtime.CompilerServices.CallerMemberName] string caller = "")
         {
             if (player == null || map == null) return false;
             if (!Config.AllowWaypoints) return false;
@@ -69,7 +70,7 @@ namespace Server.Models.AutoPath
             {
                 Map = map,
                 Point = point,
-            });
+            }, caller);
         }
 
         /// <summary>
@@ -233,6 +234,20 @@ namespace Server.Models.AutoPath
                     : $"当前地图 {player.CurrentMap.Info.Description} 未开自动寻路");
                 return;
             }
+
+            // P82-A（2026-11-30 实测，**只对假人生效**）：动作/硬直期间这一帧不推进、不重规划。
+            //
+            // 现场：27 分钟 6,147 次 AUTO PATH STARTED，其中 **6,141 次是「同图」**（每假人 19 次/分钟
+            // ≈ 每 3 秒重建一次），结果「到达刷怪点 = 0」「安全点 20 秒走不到 198 次」，
+            // 假人走了 320 秒还在 31 格外、位置在相邻两格之间来回摆。
+            //
+            // 根因：硬直期（`CanMove == false`）本帧迈不出步子，但 Process 仍继续走
+            // ReachedDestination / AdvancePath / 重规划分支，把路径反复重置回起点 ——
+            // 所以永远走不完。加这一行让「不能动的帧」什么都不做。
+            //
+            // 限定 `player.Bot != null`：真人的自动寻路行为保持原样，零影响。
+            // 组队假人也走这条路，但硬直期本来就不能动，暂停一帧不会拖慢集合。
+            if (player.Bot != null && !player.CanMove) return;
 
             if (state.WaitingForMovementStart) return;
 
@@ -496,7 +511,7 @@ namespace Server.Models.AutoPath
             return true;
         }
 
-        private bool Start(PlayerObject player, AutoPathDestination destination)
+        private bool Start(PlayerObject player, AutoPathDestination destination, string caller = "")
         {
             // 死了不规划。
             //
@@ -514,6 +529,10 @@ namespace Server.Models.AutoPath
             }
 
             EndAutoPathLog(player, state);
+
+            // P82 诊断：记下是谁发起的（CallerMemberName，零开销）。
+            state.Caller = caller;
+
             state.Destinations.Clear();
             state.Routes.Clear();
             state.NextWaypointNumber = 1;
@@ -650,7 +669,10 @@ namespace Server.Models.AutoPath
             state.StartedTick = now;
             state.TraceTick = now;
 
-            AutoPathLogger.Started(player, state.AutoPathSourceMap, state.AutoPathSource, state.AutoPathDestinationMap, state.AutoPathDestination);
+            // P82 诊断（2026-11-30）：带上**调用方名字** —— 现场 `AUTO PATH STARTED` 高达
+            // 280 次/分钟（每假人 23 次），但看不出是谁发起的，无法定位。CallerMemberName 零开销。
+            AutoPathLogger.Started(player, state.AutoPathSourceMap, state.AutoPathSource, state.AutoPathDestinationMap, state.AutoPathDestination,
+                string.IsNullOrEmpty(state.Caller) ? "?" : state.Caller);
         }
 
         /// <summary>跑满这么久才值得补一行「停在哪」——几秒内正常走完的短途不用刷屏。</summary>
@@ -677,6 +699,15 @@ namespace Server.Models.AutoPath
         private const int SlowPathTraceMs = 10000;
 
         /// <summary>
+        /// 假人的长路追踪间隔（2026-12-01 日志治理）：60 秒。
+        /// <para>
+        /// 假人每几分钟就重启一次寻路、100 个假人常年在跨图，10 秒一条会刷成
+        /// 日志量第一大头（实测 TRACE 2.75 行/秒）。真人保持 10 秒 —— 那是排查用的。
+        /// </para>
+        /// </summary>
+        private const int BotSlowPathTraceMs = 60000;
+
+        /// <summary>
         /// 一条自动寻路跑太久就报一次进度。
         /// <para>
         /// 加这一行是因为实测有「同图 60 格走了 2~5 分钟」的个案：<c>ENDED</c> 只给起点，
@@ -687,10 +718,12 @@ namespace Server.Models.AutoPath
         {
             if (state.StartedTick == 0) return;
 
+            int interval = player.Bot != null ? BotSlowPathTraceMs : SlowPathTraceMs;
+
             long now = Environment.TickCount64;
             long elapsed = now - state.StartedTick;
 
-            if (elapsed < SlowPathTraceMs || now - state.TraceTick < SlowPathTraceMs) return;
+            if (elapsed < interval || now - state.TraceTick < interval) return;
 
             state.TraceTick = now;
 

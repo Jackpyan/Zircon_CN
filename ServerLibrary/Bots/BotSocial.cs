@@ -173,7 +173,13 @@ namespace Server.Bots
                 {
                     // 一轮最多组 2 队：6 人 × 2 = 12 次邀请 + 入队广播，同一帧里做太多会顶住主循环。
                     // D-13：同时受全局上限约束（每建成一支就复查一次）。
-                    if (built >= 2) return;
+                    //
+                    // P116（2026-12-02 用户要求「优先组队」）：**从 2 队提到 3 队**。
+                    // 现场：`BotTeamCount=17`，每轮 2 队 → 需 9 轮 × 45 秒 ≈ **7 分钟**；
+                    // 而假人等待期 6 分钟就放行单刷 → 大部分人等不到就被放走，
+                    // 单刷走远后 `BuildTeams` 的「队长必须在安全区」又不满足 → **永远补不齐**。
+                    // 3 队 = 18 次邀请，仍在可接受范围（每 45 秒一次，不是每帧）。
+                    if (built >= 3) return;
                     if (BotTeam.All.Count >= maxTeams) return;
                     if (!session.IsOnline) continue;
 
@@ -181,6 +187,9 @@ namespace Server.Bots
 
                     if (leader?.Character == null) continue;
                     if (leader.Bot == null) continue;
+
+                    // P132：退队冷却中的人不当队长
+                    if (leader.Bot.TeamRejoinCooldown > SEnvir.Now) continue;
                     if (leader.Bot.Team != null) continue;
                     if (leader.GroupMembers != null) continue;
                     if (leader.Dead) continue;
@@ -203,8 +212,14 @@ namespace Server.Bots
                     //   有安全区 → 全员回城后能进圈卖货/补给，不会被怪打断；
                     //   有六合石 → 出发时全队能走同一条 4 跳传送路线（P2），不用各自跑图。
                     // 不再限定失乐园 —— 任何满足条件的城都可以，减少单城拥挤（实测 96 人挤失乐园）。
-                    if (!BotPerception.InSafeZone(leader)) continue;
-
+                    // P117（2026-12-02 用户定案）：**不再要求队长在安全区**。
+                    //
+                    // 现场：这是组队率的直接瓶颈 —— 单刷的假人越打越远，永远不在安全区，
+                    // 于是永远轮不到当队长。`BotTeamCount=17`（102 人容量）却只组到 3 队（18 人）。
+                    //
+                    // 现在：任何位置的战士都能当队长，组队后由 `ProcessTeamAssemble` 统一带回城
+                    // （回城卷 → 六合石 4 跳 → 集合图安全区）。
+                    // 仍保留下面两条 —— 集合点需要「有安全区 + 有六合石」这两个前提。
                     if (!BotPerception.HasSafeZone(map)) continue;
 
                     if (!BotTeleportGraph.HasNode(map.Index)) continue;
@@ -306,6 +321,11 @@ namespace Server.Bots
                 if (mate.Bot == null || mate.Bot.Team != null) continue;
                 if (InDeathCooldown(mate.Bot)) continue;
 
+                // P132（2026-12-03 用户定案）：**退队冷却中的人不再招募**。
+                // 现场：队员「集合 5 分钟没到集合图」→ 退队单刷 → 如果立刻又招回来，
+                // 大概率再超时 → 反复退队/入队。冷却 10 分钟（期间正常单刷）足够队伍跑完一趟。
+                if (mate.Bot.TeamRejoinCooldown > SEnvir.Now) continue;
+
                 switch (mate.Class)
                 {
                     case MirClass.Taoist:
@@ -366,7 +386,33 @@ namespace Server.Bots
             return SEnvir.Now - brain.LastDeathTime < TimeSpan.FromMinutes(minutes);
         }
 
-        private static BotTeamRole RoleForClass(MirClass cls)
+        /// <summary>
+        /// 给「已有队伍补人」用的队员筛选（P132-②，2026-12-03）。
+        /// <para>
+        /// 和建队时的 <see cref="PickTeamMates"/> 同逻辑（在线 / 未入队 / 未死亡 / 等级差 ≤ 8 / 职业配额），
+        /// 额外排除「已在任何队伍」和「退队冷却中」的人。
+        /// </para>
+        /// </summary>
+        public static List<PlayerObject> PickTeamMatesForTeam(PlayerObject leader, BotTeam team)
+        {
+            List<PlayerObject> result = new List<PlayerObject>();
+
+            if (leader == null || team == null) return result;
+
+            foreach (PlayerObject mate in PickTeamMates(leader))
+            {
+                if (mate?.Bot == null) continue;
+                if (mate.Bot.Team != null) continue;                        // 已在别的队
+                if (mate.Bot.TeamRejoinCooldown > SEnvir.Now) continue;      // 退队冷却中
+
+                result.Add(mate);
+            }
+
+            return result;
+        }
+
+        /// <summary>职业 → 队伍角色（P132：改 public，补人时 `BotTeamFlow` 也要用）。</summary>
+        public static BotTeamRole RoleForClass(MirClass cls)
         {
             switch (cls)
             {
@@ -524,7 +570,7 @@ namespace Server.Bots
         /// 建会 + 入会。
         /// <para>
         /// 建会成本很高（<c>Globals.GuildCreationCost</c> 750 万 + 每格成员 100 万），
-        /// 假人靠打怪攒到是不现实的，所以允许一次性注资（<see cref="Config.BotGuildGrantGold"/>）。
+        /// 假人靠打怪攒到是不现实的，所以建会前一步按「建会成本 + 500 万缓冲」自动补差额（P105）。
         /// 注资是<b>显式的</b>：配置为 0 就不注资，假人只会用自己攒的钱建会（大概率永远建不起来）。
         /// </para>
         /// </summary>
@@ -561,7 +607,39 @@ namespace Server.Bots
             {
                 string name = names[i];
 
-                if (FindGuild(name) != null) continue;
+                GuildInfo existing = FindGuild(name);
+
+                if (existing != null)
+                {
+                    // P103（2026-12-02 生产实测）：**0 成员的行会要删掉**。
+                    //
+                    // 现场数据库 6 个行会全是 0 成员（明月楼/旧时光/铁血同盟/听雨轩/长安城），
+                    // 造成三处死锁：
+                    //   · 这里 `FindGuild != null` → 不建会
+                    //   · `JoinGuilds` 找不到「在线且有 AddMember 权限」的成员 → 加不进去
+                    //   · `CleanupStaleGuilds` 因为「名字在清单里」→ 不清理
+                    // → 假人永远没有行会。
+                    //
+                    // 这里**只删不建**：删完直接 return，交给下一轮（20 秒后）自然走建会分支。
+                    // 这样每轮最多处理一个空会，不会同一帧连续删/建多个。
+                    //
+                    // 判定条件与 `CleanupStaleGuilds` 一致；`StarterGuild`（系统起始行会，
+                    // 上限 0、成员 0）**不做任何操作**，保留现状。
+                    if (existing.Members.Count == 0
+                        && !existing.StarterGuild
+                        && existing.Conquest == null
+                        && existing.Items.Count == 0)
+                    {
+                        BotLog.Info(0, string.Format(
+                            "行会「{0}」是空会（0 成员），已删除（下一轮会重建）", name));
+
+                        existing.Delete();
+
+                        return;
+                    }
+
+                    continue;
+                }
 
                 BotSession founder = PickFounder();
 
@@ -608,25 +686,30 @@ namespace Server.Bots
 
             long cost = members * Globals.GuildMemberCost + Globals.GuildCreationCost;
 
-            // 钱不够就注资（只在允许注资时）。这里**不改**已有金币，只补差额，
-            // 免得把一个已经攒了钱的假人金币抹平。
-            if (player.Gold.Amount < cost && Config.BotGuildGrantGold > 0)
-            {
-                long grant = cost - player.Gold.Amount;
+            // P105（2026-12-02 用户定案）：**建会前一步按差额自动补金币，不再用固定注资额**。
+            //
+            // 原来靠 `Config.BotGuildGrantGold`（固定 2750 万）兜底，问题是：
+            //   · 改了 `BotGuildMembers`（买更多成员格）后固定额就不够了，要手工重算配置
+            //   · 配置成 0 就完全不注资，假人靠打怪攒 2750 万不现实 → 永远建不起来
+            //
+            // 现在按「建会成本 + 500 万缓冲」算目标值，只补差额：
+            //   · 建会成本随 `BotGuildMembers` 自动变化，不用手工同步配置
+            //   · 500 万缓冲保证建会完还能买药/修装备，不会刚建会就裸奔
+            //   · 已经攒够的假人一分钱都不动（`grant <= 0` 时跳过）
+            const long GuildGrantBuffer = 5_000_000;
 
-                player.Gold.Amount += grant;
+            long target = cost + GuildGrantBuffer;
+
+            if (player.Gold.Amount < target)
+            {
+                long grant = target - player.Gold.Amount;
+
+                player.Gold.Amount = target;
                 player.GoldChanged();
 
                 BotLog.Info(session.Profile.Seq, string.Format(
-                    "行会注资：{0} 金币（建会需要 {1}），用于创建「{2}」", grant, cost, name));
-            }
-
-            if (player.Gold.Amount < cost)
-            {
-                BotLog.Warn(session.Profile.Seq, string.Format(
-                    "建会放弃：金币 {0} 不够 {1}（可调高 BotGuildGrantGold）", player.Gold.Amount, cost));
-
-                return;
+                    "行会注资：{0} 金币（建会需要 {1} + 缓冲 {2}，原持有 {3}），用于创建「{4}」",
+                    grant, cost, GuildGrantBuffer, target - grant, name));
             }
 
             int before = SEnvir.GuildInfoList.Binding.Count;
@@ -645,56 +728,78 @@ namespace Server.Bots
                 BotLog.Warn(session.Profile.Seq, string.Format("行会创建失败：{0}（名字重复或金币不足）", name));
         }
 
-        /// <summary>没有行会的假人，逐个塞进假人行会（邀请 → 自己接受）。</summary>
+        /// <summary>
+        /// 没有行会的假人，逐个塞进假人行会（邀请 → 自己接受）。
+        /// <para>
+        /// P104（2026-12-02 用户要求）：**随机挑人，不按列表顺序**。
+        /// </para>
+        /// <para>
+        /// 原来直接 <c>foreach (BotRoster.AllSessions)</c> + 末尾 <c>return</c>，等于
+        /// 「每 20 秒按列表顺序塞一个」—— 于是 BOT#00~#19 全进明月楼、#20~#39 全进旧时光，
+        /// **列表挨着的人都在同一个会里**。现在先收集全部候选，再随机挑一个。
+        /// </para>
+        /// <para>
+        /// 「一次只处理一个」的约束保留：同一帧连续 30 次入会会让公会包广播把主循环顶住。
+        /// </para>
+        /// </summary>
         private static void JoinGuilds()
         {
+            List<BotSession> candidates = new List<BotSession>();
+
             foreach (BotSession session in BotRoster.AllSessions)
             {
                 if (!session.IsOnline) continue;
 
-                PlayerObject bot = session.Connection?.Player;
+                PlayerObject player = session.Connection?.Player;
 
-                if (bot?.Character == null) continue;
-                if (bot.Character.GuildMember != null) continue;
+                if (player?.Character == null) continue;
+                if (player.Character.GuildMember != null) continue;
 
                 // 2026-11-22：**退会冷却内不要邀请**。
                 // 引擎规定退会后 GuildTime = 现在 + 1 天，冷却内 GuildJoin 一定失败；
                 // 不跳过的话，换会的假人会在这一整天里每 20 秒刷一条「入会失败」，
                 // 而且邀请对象会一直挂在 GuildInvitation 上。
-                if (bot.Character.GuildTime > SEnvir.Now) continue;
+                if (player.Character.GuildTime > SEnvir.Now) continue;
 
-                // 上一轮发过邀请但没接受（比如中间被打断），先把它接受掉。
-                if (bot.GuildInvitation != null)
-                {
-                    bot.GuildJoin();
-                    return;
-                }
+                candidates.Add(session);
+            }
 
-                GuildInfo guild = PickJoinableGuild();
+            if (candidates.Count == 0) return;
 
-                if (guild == null) return;
+            BotSession picked = candidates[SEnvir.Random.Next(candidates.Count)];
 
-                PlayerObject leader = guild.Members
-                    .Where(x => x.OnlinePlayer != null)
-                    .Select(x => x.OnlinePlayer)
-                    .FirstOrDefault(x => (x.Character.GuildMember?.Permission & GuildPermission.AddMember) == GuildPermission.AddMember);
+            PlayerObject bot = picked.Connection?.Player;
 
-                if (leader == null) continue;
+            if (bot == null) return;
 
-                leader.GuildInviteMember(new C.GuildInviteMember { Name = bot.Name });
-
-                // GuildInviteMember 只挂 GuildInvitation 并发包，不会自动入会 —— 必须自己再调一次。
-                if (bot.GuildInvitation != null)
-                    bot.GuildJoin();
-
-                if (bot.Character.GuildMember != null)
-                    BotLog.Info(session.Profile.Seq, string.Format("已加入行会：{0}", bot.Character.GuildMember.Guild.GuildName));
-                else
-                    BotLog.Warn(session.Profile.Seq, string.Format("入会失败：{0}（邀请未生效或被拒）", bot.Name));
-
-                // 一次只处理一个：同一帧连续 30 次入会会让公会包广播把主循环顶住。
+            // 上一轮发过邀请但没接受（比如中间被打断），先把它接受掉。
+            if (bot.GuildInvitation != null)
+            {
+                bot.GuildJoin();
                 return;
             }
+
+            GuildInfo guild = PickJoinableGuild();
+
+            if (guild == null) return;
+
+            PlayerObject leader = guild.Members
+                .Where(x => x.OnlinePlayer != null)
+                .Select(x => x.OnlinePlayer)
+                .FirstOrDefault(x => (x.Character.GuildMember?.Permission & GuildPermission.AddMember) == GuildPermission.AddMember);
+
+            if (leader == null) return;
+
+            leader.GuildInviteMember(new C.GuildInviteMember { Name = bot.Name });
+
+            // GuildInviteMember 只挂 GuildInvitation 并发包，不会自动入会 —— 必须自己再调一次。
+            if (bot.GuildInvitation != null)
+                bot.GuildJoin();
+
+            if (bot.Character.GuildMember != null)
+                BotLog.Info(picked.Profile.Seq, string.Format("已加入行会：{0}", bot.Character.GuildMember.Guild.GuildName));
+            else
+                BotLog.Warn(picked.Profile.Seq, string.Format("入会失败：{0}（邀请未生效或被拒）", bot.Name));
         }
 
         /// <summary>
@@ -889,6 +994,13 @@ namespace Server.Bots
 
             HashSet<string> botNames = BotNameSet();
 
+            // P104（2026-12-02 用户要求）：**从未满的会里随机挑**。
+            //
+            // 原来按清单顺序返回「第一个未满的」—— 配合 `JoinGuilds` 的列表顺序，
+            // 结果是「明月楼塞满 20 人 → 才开始塞旧时光」，每个会里都是列表相邻的一批人。
+            // 现在先收集全部可入的会，再随机选。
+            List<GuildInfo> candidates = new List<GuildInfo>();
+
             foreach (string name in names)
             {
                 GuildInfo guild = FindGuild(name);
@@ -901,10 +1013,12 @@ namespace Server.Bots
                 // 否则真人玩家永远进不了会。
                 if (CountBotsInGuild(guild, botNames) >= Config.BotGuildBotLimit) continue;
 
-                return guild;
+                candidates.Add(guild);
             }
 
-            return null;
+            if (candidates.Count == 0) return null;
+
+            return candidates[SEnvir.Random.Next(candidates.Count)];
         }
 
         /// <summary>当前所有假人的角色名集合（用于区分「会里哪些成员是假人」）。</summary>

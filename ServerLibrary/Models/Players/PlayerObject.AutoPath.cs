@@ -1,4 +1,4 @@
-using Library;
+﻿using Library;
 using Library.SystemModels;
 using Server.Models.AutoPath;
 using System.Collections.Generic;
@@ -22,6 +22,8 @@ namespace Server.Models
 
     internal sealed class AutoPathState
     {
+        /// <summary>最近一次启动的调用方（P82 诊断，2026-11-30）。</summary>
+        public string Caller;
         public readonly List<AutoPathDestination> Destinations = new List<AutoPathDestination>();
         public readonly List<AutoPathRoute> Routes = new List<AutoPathRoute>();
         public int NextWaypointNumber = 1;

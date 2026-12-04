@@ -93,13 +93,34 @@ namespace Server.Bots
 
             if (map == null) return null;
 
+            // 2026-11-30 回滚说明：**不要过滤安全区**。
+            //
+            // 本服 Lv1~10 的练级图只有 4 张 —— 比奇城、失乐园、潘夜村、诺玛村落（huntmap 实测），
+            // **全是城镇**。城里的鸡/猪/牛/鹿就刷在安全区外沿，是新人唯一的练级对象。
+            // 之前加的「城镇图不找怪 / 玩家在安全区不找怪」直接把新人唯一的活路堵死，
+            // 假人只能原地绕圈。正确做法是让它们**走出安全区去打**，而不是不找。
+            //
+            // 唯一的例外：目标**自己站在安全区里**（引擎 `InSafeZone` 判定），那种确实打不了，跳过。
+
             MonsterObject best = null;
             int bestScore = int.MaxValue;
+
+            // P82-B（2026-11-30 实测）：**只返回能打到的怪，取消「轮 1 放行圈内怪」**。
+            //
+            // 上一版（§13.63）为「城里没圈外怪时也能动」加了轮 1，把安全区内的怪当路标。
+            // 后果是假人锁定了**打不到的怪**：进 Fight → P81「硬直期不弃点」让它永远不换目标
+            // → 永远不去刷怪点（现场 `到达刷怪点 = 0`）→ 击杀 9.4 只/假人/小时。
+            //
+            // 正确路径：城里选不到能打的怪 → 继续 GoHunt → 走向刷怪点 → **走出安全区** →
+            // 圈外的怪自然就能打了。不需要「站在圈里盯着圈内的怪」。
 
             foreach (MapObject ob in map.Objects)
             {
                 if (!(ob is MonsterObject monster)) continue;
                 if (monster.Dead || monster.Node == null) continue;
+
+                // 目标站在安全区里打不了（引擎 `InSafeZone` 时不能攻击），跳过。
+                if (monster.InSafeZone) continue;
 
                 // 食人花等地下怪：未冒出地面时引擎置 Visible=false，此时不可攻击。
                 // 不过滤的话假人会把它选为目标、贴脸打却打不中，一直重复（用户 2026-11-14 观察）。
@@ -335,6 +356,36 @@ namespace Server.Bots
             if (map == null) return 0;
 
             return CountMonstersAround(map, center, radius);
+        }
+
+        /// <summary>
+        /// 半径内**会主动攻击**的活怪数（P84，2026-11-30）。
+        /// <para>
+        /// 与 <see cref="CountMonstersAround(PlayerObject,int)"/> 的区别：排除 <c>Passive</c> 的怪。
+        /// 鸡 / 鹿这类被动怪站着不动，把它们算进「被围」会让假人在新手城里永远处于「被围」状态 ——
+        /// 这正是「一出安全区就被拉回」修不干净的原因。
+        /// </para>
+        /// </summary>
+        public static int CountAggressiveMonstersAround(PlayerObject player, int radius)
+        {
+            Map map = player?.CurrentMap;
+
+            if (map == null) return 0;
+
+            int count = 0;
+
+            foreach (MapObject ob in map.Objects)
+            {
+                if (!(ob is MonsterObject monster)) continue;
+                if (monster.Dead || monster.Node == null) continue;
+                if (monster.PetOwner != null) continue;
+                if (monster.Passive) continue;
+                if (BotNavigator.Distance(player.CurrentLocation, monster.CurrentLocation) > radius) continue;
+
+                count++;
+            }
+
+            return count;
         }
 
         private static int CountMonstersAround(Map map, Point center, int radius)
@@ -2134,6 +2185,47 @@ namespace Server.Bots
         /// 引擎的修理页本身并不按类型限制，所以类型找不到时退到这份全量表。
         /// </para>
         /// </summary>
+        private static Dictionary<ItemType, List<MapInfo>> _traderMapsByType;
+
+        /// <summary>
+        /// 全服**收这一类**的收购商所在地图（P68，2026-11-30）。
+        /// <para>
+        /// 兜底用：卖货时「当前图 → 主城 → 练级白名单」三级都找不到收购商就会
+        /// `没有任何地图收 武器，放弃这趟卖货`（昨夜 172 次，其中武器 82 次）。
+        /// 这里按 NPC 数据扫一遍（不加载地图），退到「任意一张有收购商的地图」。
+        /// </para>
+        /// </summary>
+        public static List<MapInfo> TraderMapsFor(ItemType itemType)
+        {
+            if (_traderMapsByType == null)
+            {
+                Dictionary<ItemType, List<MapInfo>> index = new Dictionary<ItemType, List<MapInfo>>();
+
+                foreach (NPCInfo npc in SEnvir.NPCInfoList.Binding)
+                {
+                    MapInfo map = npc?.Region?.Map;
+
+                    if (map == null) continue;
+
+                    foreach (ItemType accepted in Enum.GetValues(typeof(ItemType)))
+                    {
+                        if (!AcceptsType(npc, accepted)) continue;
+
+                        if (!index.TryGetValue(accepted, out List<MapInfo> maps))
+                            index[accepted] = maps = new List<MapInfo>();
+
+                        if (!maps.Contains(map)) maps.Add(map);
+                    }
+                }
+
+                if (index.Count == 0) return new List<MapInfo>();
+
+                _traderMapsByType = index;
+            }
+
+            return _traderMapsByType.TryGetValue(itemType, out List<MapInfo> found) ? found : new List<MapInfo>();
+        }
+
         public static List<MapInfo> AllRepairMaps()
         {
             if (_allRepairMaps != null) return _allRepairMaps;
