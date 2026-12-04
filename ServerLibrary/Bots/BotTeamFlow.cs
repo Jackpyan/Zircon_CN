@@ -112,6 +112,7 @@ namespace Server.Bots
 
 
 
+
         /// <summary>
         /// 「已放弃精确集合」标记（P120，2026-12-02）：60 秒走不到安全区后置位，
         /// 之后不再走 `ToSafeZone`，直接进卖货/补给流程。进圈时复位。
@@ -2149,6 +2150,7 @@ namespace Server.Bots
             bool inDestinationArea = currentMapInfo != null && destination != null
                 && (currentMapInfo == destination
                     || Math.Abs(currentMapInfo.Index - destination.Index) <= 1);
+
 
             if (inDestinationArea)
             {
