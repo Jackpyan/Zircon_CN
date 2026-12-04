@@ -1,4 +1,4 @@
-using Silk.NET.Core;
+﻿using Silk.NET.Core;
 using Silk.NET.Core.Native;
 using Silk.NET.Direct3D11;
 using Silk.NET.DXGI;
@@ -553,8 +553,61 @@ namespace Shared.Rendering.SilkD3D11
         {
             SilkD3D11RenderTarget target = CreateRenderTargetCore(size);
             _renderTargets.Add(target);
+
+            // P70-C（2026-11-30 诊断）：统计渲染目标的创建/释放/存活，
+            // 用于判断「客户端卡死」是不是渲染目标泄漏导致显存耗尽。
+            _renderTargetsCreated++;
+
+            LogRenderTargetStats();
+
             return RenderTargetResource.From(RenderTexture.From(target.Texture), RenderSurface.From(target));
         }
+
+        /// <summary>渲染目标统计（P70-C）：每 60 秒最多打一条。</summary>
+        private void LogRenderTargetStats()
+        {
+            long now = Environment.TickCount64;
+
+            if (_nextRenderTargetLog != 0 && now < _nextRenderTargetLog) return;
+
+            _nextRenderTargetLog = now + 60000;
+
+            int alive = _renderTargets.Count;
+            long approxMb = 0;
+
+            foreach (SilkD3D11RenderTarget target in _renderTargets)
+                approxMb += (long)target.Size.Width * target.Size.Height * 4;
+
+            WriteRenderLog(string.Format(
+                "渲染目标：创建 {0} / 释放 {1} / 存活 {2}（约 {3:0.0} MB）",
+                _renderTargetsCreated, _renderTargetsReleased, alive, approxMb / 1048576.0));
+        }
+
+        /// <summary>
+        /// 渲染诊断日志（P70-C）。客户端是 WinExe，没有控制台，`Console.WriteLine` 看不到，
+        /// 所以直接追加到 `Errors/render-diagnostics.log`，和崩溃日志放一起。
+        /// </summary>
+        private static void WriteRenderLog(string message)
+        {
+            try
+            {
+                string directory = System.IO.Path.Combine(AppContext.BaseDirectory, "Errors");
+
+                System.IO.Directory.CreateDirectory(directory);
+
+                System.IO.File.AppendAllText(
+                    System.IO.Path.Combine(directory, "render-diagnostics.log"),
+                    string.Format("[{0:yyyy-MM-dd HH:mm:ss}] {1}{2}", DateTime.Now, message, Environment.NewLine));
+            }
+            catch
+            {
+                // 诊断日志失败绝不能影响渲染
+            }
+        }
+
+        private long _renderTargetsCreated;
+        private long _renderTargetsReleased;
+        private long _nextRenderTargetLog;
 
         public void ReleaseRenderTarget(RenderTargetResource renderTarget)
         {
@@ -564,6 +617,9 @@ namespace Shared.Rendering.SilkD3D11
             EndSpriteBatch();
             FlushLines();
             _renderTargets.Remove(target);
+            _renderTargetsReleased++;
+
+            LogRenderTargetStats();
             if (_currentTarget == target)
                 _currentTarget = _backBufferTarget;
             target.Dispose();
@@ -842,7 +898,9 @@ namespace Shared.Rendering.SilkD3D11
             fixed (SpriteVertex* vertices = _vertexUpload)
             {
                 WriteSpriteVertices(vertices, item, 0);
-                UpdateBuffer(_vertexBuffer, vertices, (uint)(sizeof(SpriteVertex) * 6));
+
+                if (!TryUpdateBuffer(_vertexBuffer, vertices, (uint)(sizeof(SpriteVertex) * 6)))
+                    return;
             }
 
             _batchTextureSlots.Clear();
@@ -869,7 +927,8 @@ namespace Shared.Rendering.SilkD3D11
                     WriteSpriteVertices(vertices + i * 6, sprite, textureIndex);
                 }
 
-                UpdateBuffer(_vertexBuffer, vertices, (uint)(sizeof(SpriteVertex) * 6 * count));
+                if (!TryUpdateBuffer(_vertexBuffer, vertices, (uint)(sizeof(SpriteVertex) * 6 * count)))
+                    return;
             }
 
             SubmitSpriteBatch(item, count, _batchTextureSlots);
@@ -933,10 +992,15 @@ namespace Shared.Rendering.SilkD3D11
             projection.M41 = -1.0f;
             projection.M42 = 1.0f;
             projection = Matrix4x4.Transpose(projection);
-            UpdateBuffer(_matrixBuffer, &projection, (uint)sizeof(Matrix4x4));
+
+            // P70-A：常量缓冲上传失败同样跳过本批（原来是 Check 抛异常 → 整帧中断）。
+            if (!TryUpdateBuffer(_matrixBuffer, &projection, (uint)sizeof(Matrix4x4)))
+                return;
 
             EffectConstants effect = CreateEffectConstants(item);
-            UpdateBuffer(_effectBuffer, &effect, (uint)sizeof(EffectConstants));
+
+            if (!TryUpdateBuffer(_effectBuffer, &effect, (uint)sizeof(EffectConstants)))
+                return;
 
             uint stride = (uint)sizeof(SpriteVertex);
             uint offset = 0;
@@ -1545,13 +1609,49 @@ namespace Shared.Rendering.SilkD3D11
             _deviceContext.RSSetViewports(1, &viewport);
         }
 
-        private void UpdateBuffer(ComPtr<ID3D11Buffer> buffer, void* data, uint size)
+        /// <summary>
+        /// 上传顶点数据（P70-A，2026-11-30）。
+        /// <para>
+        /// 原来 Map 失败直接 `Check(...)` 抛异常 —— 显存/内存吃紧时（现场
+        /// `map D3D11 buffer 执行失败，HRESULT：0x8007000E` = E_OUTOFMEMORY）
+        /// 异常会打断整帧渲染，客户端直接卡死。
+        /// 现在返回 false 让调用方**跳过这一批**：最多掉几帧画面，不会卡死。
+        /// </para>
+        /// </summary>
+        private bool TryUpdateBuffer(ComPtr<ID3D11Buffer> buffer, void* data, uint size)
         {
             MappedSubresource mapped = default;
-            Check(_deviceContext.Map((ID3D11Resource*)buffer.Handle, 0, D3DMap.WriteDiscard, 0, &mapped), "map D3D11 buffer");
+
+            int result = _deviceContext.Map((ID3D11Resource*)buffer.Handle, 0, D3DMap.WriteDiscard, 0, &mapped);
+
+            if (result < 0)
+            {
+                _bufferMapFailures++;
+
+                if (_nextBufferMapLog == default || Environment.TickCount64 >= _nextBufferMapLog)
+                {
+                    _nextBufferMapLog = Environment.TickCount64 + 30000;
+
+                    RenderDiagnostics.Count(RenderDiagnostics.Counter.SpritesQueued, 0);
+
+                    WriteRenderLog(string.Format(
+                        "顶点缓冲上传失败（HRESULT 0x{0:X8}，累计 {1} 次），本批跳过",
+                        result, _bufferMapFailures));
+                }
+
+                return false;
+            }
+
             System.Buffer.MemoryCopy(data, mapped.PData, size, size);
             _deviceContext.Unmap((ID3D11Resource*)buffer.Handle, 0);
+
+            return true;
         }
+
+        /// <summary>顶点缓冲上传失败次数（P70-A 诊断）。</summary>
+        private long _bufferMapFailures;
+
+        private long _nextBufferMapLog;
 
         private void LoadTextures()
         {
