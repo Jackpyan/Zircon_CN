@@ -12,7 +12,9 @@
    浏览器拿到的仍是**构建时打进清单的旧内容**；而清单里的 `.br` 压缩变体更顽固（删了文件返回 0 字节，
    整站变成无样式）。换一个没被压缩清单收录的新文件名，就能稳定从磁盘取明文 200。
    **以后改样式：复制成新文件名（改版本号）并更新这一行即可。** *@
-    <link rel="stylesheet" href="css/app.v20261129.css" />
+    @* 2026-11-30：职业分布改 4 列，样式文件换版本号（见上面的说明：改样式必须换新文件名）。 *@
+    @* 2026-12-01：加表格分页样式（.bot-pager），再次换版本号。 *@
+    <link rel="stylesheet" href="css/app.v20261201.css" />
     <ImportMap />
     <HeadOutlet @rendermode="InteractiveServer" />
 </head>

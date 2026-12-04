@@ -108,6 +108,37 @@
         </div>
     </div>
 
+    @* ===================== 职业在线 / 配额（2026-11-30） ===================== *@
+    @* 用户要求：显示各职业当前在线数与该职业的配额上限。
+       配额 = 目标在线数 × 职业比例（配置 BotClassRatio，默认 1:1:2:2）。
+       配额为 -1 表示未启用配额（配置留空或格式错误）。 *@
+    <h2 style="margin:4px 0 2px;font-size:16px;">
+        职业分布
+        <small style="font-size:11px;font-weight:400;opacity:.6;">
+            比例 @Config.BotClassRatio · 某职业满额后跳过该职业上线，总数不足时自动放开补位
+        </small>
+    </h2>
+    <div class="class-grid">
+        @foreach (BotClassStat stat in Overview.ClassStats)
+        {
+            bool full = stat.Quota > 0 && stat.Online >= stat.Quota;
+
+            <div class="config-field">
+                <span>@stat.Name <em>@(stat.Quota < 0 ? "不限制" : $"配额 {stat.Quota}")</em></span>
+                <strong style="@(full ? "color:var(--amber,#b8860b);" : "")">
+                    @stat.Online
+                    @if (stat.Quota >= 0)
+                    {
+                        <small style="font-weight:400;opacity:.6;"> / @stat.Quota</small>
+                    }
+                </strong>
+                <span class="field-note">
+                    @(stat.Quota < 0 ? "未启用职业配额" : full ? "已达配额，后续该职业跳过" : $"还可上 {Math.Max(0, stat.Quota - stat.Online)} 个")
+                </span>
+            </div>
+        }
+    </div>
+
     @* ===================== 假人性能（P4-5） ===================== *@
     @* 用 config-grid 而不是 metric-grid：这里要的是「一眼扫到有没有异常」，
        8 个数字排成 3 列紧凑列表比 8 张 140px 的大卡片更省屏，
@@ -217,15 +248,21 @@
         @* 假人列表过滤（2026-11-18 用户要求）：100 个假人里翻找太费劲，
            支持按序号 / 角色 / 职业 / 地图 / 状态 / 最近动作 / 错误 任意关键字过滤。 *@
         <div class="bot-filter-bar">
+            @* 2026-12-01：加 @bind:after —— 输入/勾选后立刻重算，不等下一次 3 秒刷新。 *@
             <input class="bot-filter-input" @bind="_botFilter" @bind:event="oninput"
+                   @bind:after="OnFilterChanged"
                    placeholder="过滤：序号 / 角色 / 职业 / 地图 / 状态 / 最近动作 / 错误…" />
             <span class="text-muted" style="font-size:11px;white-space:nowrap;">
-                @FilteredRows.Count() / @Rows.Length 个
+                @_filteredRows.Count / @Rows.Length 个
             </span>
             @if (!string.IsNullOrWhiteSpace(_botFilter))
             {
-                <button class="bot-filter-clear" @onclick="() => _botFilter = string.Empty">清空</button>
+                <button class="bot-filter-clear" @onclick="ClearFilter">清空</button>
             }
+            <label class="bot-filter-online" style="display:inline-flex;align-items:center;gap:6px;font-size:11px;white-space:nowrap;cursor:pointer;">
+                <input type="checkbox" @bind="_onlineOnly" @bind:after="OnFilterChanged" />
+                只显示在线
+            </label>
         </div>
 
         <div class="table-panel standalone">
@@ -256,13 +293,15 @@
                         </tr>
                     </thead>
                     <tbody>
-                        @foreach (BotSnapshot row in FilteredRows)
+                        @* 2026-12-01：只渲染当前页（默认 20 行）+ @key 让 diff 按序号匹配。
+                           原来 100 行全渲染，单页 HTML 463 KB，点进来要卡几秒。 *@
+                        @foreach (BotSnapshot row in PagedRows)
                         {
                             BotSnapshot capturedRow = row;
 
                             @* 整行可点：点开就是照片 2-1 那个角色详情弹窗（P5-3）。
                                操作列必须 stopPropagation，否则点「踢下线」会顺手弹窗。 *@
-                            <tr style="@RowStyle(row);cursor:pointer;" title="点这一行看角色详情"
+                            <tr @key="row.Seq" style="@RowStyle(row);cursor:pointer;" title="点这一行看角色详情"
                                 @onclick="() => OpenDetail(capturedRow)">
                                 <td>@row.Seq</td>
                                 <td>@row.CharacterName</td>
@@ -345,7 +384,7 @@
                                                           Click="@(() => Teleport(row.Seq))" Disabled="@(!_canOperate)" />
                                             <RadzenButton Text="踢下线" Size="ButtonSize.ExtraSmall" ButtonStyle="ButtonStyle.Warning"
                                                           Click="@(() => Kick(row.Seq))" Disabled="@(!_canOperate)" />
-                                            @if (_canOwner && row.ClassName != "Warrior")
+                                            @if (_canOwner)
                                             {
                                                 <RadzenButton Text="技能自检" Size="ButtonSize.ExtraSmall" ButtonStyle="ButtonStyle.Danger"
                                                               Click="@(() => OpenSkillCheck(row.Seq, row.Level))" />
@@ -368,6 +407,25 @@
                     </tbody>
                 </table>
             </div>
+        </div>
+
+        @* 实时表分页（2026-12-01）：每页默认 20 行，可切 20/50/100。
+           原来 100 行全渲染，单页 463 KB，浏览器要解析 3,000 个 <td> + 500 个按钮。 *@
+        <div class="bot-pager">
+            <button class="bot-pager-btn" @onclick="() => GoPage(1)" disabled="@(_page <= 1)" title="第一页">«</button>
+            <button class="bot-pager-btn" @onclick="() => GoPage(_page - 1)" disabled="@(_page <= 1)" title="上一页">‹</button>
+            <span class="bot-pager-info">第 @_page / @PageCount 页 · 共 @_filteredRows.Count 条</span>
+            <button class="bot-pager-btn" @onclick="() => GoPage(_page + 1)" disabled="@(_page >= PageCount)" title="下一页">›</button>
+            <button class="bot-pager-btn" @onclick="() => GoPage(PageCount)" disabled="@(_page >= PageCount)" title="最后一页">»</button>
+
+            <span class="bot-pager-size">
+                每页
+                @foreach (int size in PageSizeOptions)
+                {
+                    <button class="bot-pager-btn @(_pageSize == size ? "active" : "")"
+                            @onclick="() => SetPageSize(size)">@size</button>
+                }
+            </span>
         </div>
 
         <p style="opacity:.6;font-size:12px;margin:10px 0 0;">
@@ -745,9 +803,11 @@
                         </tr>
                     </thead>
                     <tbody>
-                        @foreach (BotProfileRow row in Profiles)
+                        @* 2026-12-01：档案表也分页（49 行 = 112 KB，占首屏 24%）。
+                           这是跨重启的历史数据，运营不需要一次看完。 *@
+                        @foreach (BotProfileRow row in PagedProfiles)
                         {
-                            <tr>
+                            <tr @key="row.CharacterName">
                                 <td>@row.Seq</td>
                                 <td>@row.CharacterName</td>
                                 <td>@ClassText(row.ClassName)</td>
@@ -769,6 +829,15 @@
                     </tbody>
                 </table>
             </div>
+        </div>
+
+        @* 档案表分页（2026-12-01）：49 行 = 112 KB，占首屏 24%。 *@
+        <div class="bot-pager">
+            <button class="bot-pager-btn" @onclick="() => GoProfilePage(1)" disabled="@(_profilePage <= 1)" title="第一页">«</button>
+            <button class="bot-pager-btn" @onclick="() => GoProfilePage(_profilePage - 1)" disabled="@(_profilePage <= 1)" title="上一页">‹</button>
+            <span class="bot-pager-info">第 @_profilePage / @ProfilePageCount 页 · 共 @Profiles.Count 条</span>
+            <button class="bot-pager-btn" @onclick="() => GoProfilePage(_profilePage + 1)" disabled="@(_profilePage >= ProfilePageCount)" title="下一页">›</button>
+            <button class="bot-pager-btn" @onclick="() => GoProfilePage(ProfilePageCount)" disabled="@(_profilePage >= ProfilePageCount)" title="最后一页">»</button>
         </div>
     }
 
@@ -915,7 +984,7 @@
     <div class="control-cluster" style="margin-bottom:10px;">
         <div class="config-field" style="min-width:150px;">
             <span>假人</span>
-            <select @bind="_logSeqFilter" @bind:after="RefreshLogs">
+            <select @bind="_logSeqFilter" @bind:after="@(() => RefreshLogs(true))">
                 <option value="0">全部</option>
                 @foreach (int seq in _logSeqOptions)
                 {
@@ -925,7 +994,7 @@
         </div>
         <div class="config-field" style="min-width:130px;">
             <span>级别</span>
-            <select @bind="_logLevelFilter" @bind:after="RefreshLogs">
+            <select @bind="_logLevelFilter" @bind:after="@(() => RefreshLogs(true))">
                 <option value="">全部</option>
                 <option value="DEBUG">Debug</option>
                 <option value="INFO">Info</option>
@@ -936,7 +1005,7 @@
         @* 日志内容过滤（2026-11-18 用户要求）：按关键字在整行里找，例如「补毒」「捡不到」。 *@
         <div class="config-field" style="min-width:200px;flex:1;">
             <span>内容</span>
-            <input type="text" @bind="_logTextFilter" @bind:event="oninput" @bind:after="RefreshLogs"
+            <input type="text" @bind="_logTextFilter" @bind:event="oninput" @bind:after="@(() => RefreshLogs(true))"
                    placeholder="包含关键字，如 补给 / 补毒 / 捡不到…" />
         </div>
         <RadzenButton Text="@(_logPaused ? "恢复滚动" : "暂停滚动")"
@@ -1277,6 +1346,8 @@
                 <p style="opacity:.75;font-size:12.5px;margin:0 0 12px;">
                     把假人直接升级到指定等级，再跑一次技能补齐（<code>BotSkills.Sync</code>），
                     用于验证「升级时技能补到、能不能放出来」。会给假人加经验，请谨慎操作。
+                    <br />
+                    关键技能：法师火球术（7 级）／道士灵魂火符（13 级）／战士刺杀剑术（19 级）／刺客出血（20 级）。
                 </p>
 
                 <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
@@ -1366,19 +1437,72 @@
     /// <summary>假人列表的自定义过滤关键字（2026-11-18，空 = 不过滤）。</summary>
     private string _botFilter = string.Empty;
 
+    // ============================================================
+    // 分页（2026-12-01 页面卡顿优化，用户确认实施方案 1+2）
+    //
+    // 背景（远程实测）：/bots 首屏 HTML **463 KB**，其中实时表 101 行占 308 KB（68%）、
+    // 档案表 50 行占 112 KB（24%）；全页 3,000 个 <td> + 500 个 <button>。
+    // 服务端只花 11~23 ms，卡在浏览器：解析 463 KB + 预渲染两遍 + 每 2 秒全量 diff。
+    //
+    // 现在两张表都按页渲染，默认每页 20 行 → 首屏约 110 KB（-76%）。
+    // ============================================================
+
+    /// <summary>实时表可选的每页行数。</summary>
+    private static readonly int[] PageSizeOptions = { 20, 50, 100 };
+
+    /// <summary>实时表当前页（1 基）。</summary>
+    private int _page = 1;
+
+    /// <summary>实时表每页行数（用户可切 20 / 50 / 100）。</summary>
+    private int _pageSize = 20;
+
+    /// <summary>档案表当前页（1 基）。</summary>
+    private int _profilePage = 1;
+
+    /// <summary>档案表每页行数。</summary>
+    private int _profilePageSize = 20;
+
     /// <summary>
-    /// 过滤后的假人列表：序号 / 角色 / 职业 / 地图 / 状态 / 最近动作 / 最后错误，
+    /// 过滤后的完整结果（<see cref="Refresh"/> 与筛选条件变化时重算一次，渲染期间直接复用）。
+    /// <para>
+    /// 原来是个每次访问都重算的 LINQ 属性 —— 页面里被引用 2 次（计数 + 遍历），
+    /// 每次渲染要枚举 100 条 × 10 个字段的 <c>Contains</c>。缓存成 List 后只算一遍。
+    /// </para>
+    /// </summary>
+    private List<BotSnapshot> _filteredRows = new();
+
+    /// <summary>实时表当前页的数据（分页切片）。</summary>
+    private IEnumerable<BotSnapshot> PagedRows =>
+        _filteredRows.Skip((_page - 1) * _pageSize).Take(_pageSize);
+
+    /// <summary>实时表总页数（至少 1，避免空表时显示「第 1 / 0 页」）。</summary>
+    private int PageCount => Math.Max(1, (_filteredRows.Count + _pageSize - 1) / _pageSize);
+
+    /// <summary>档案表当前页的数据（分页切片）。</summary>
+    private IEnumerable<BotProfileRow> PagedProfiles =>
+        Profiles.Skip((_profilePage - 1) * _profilePageSize).Take(_profilePageSize);
+
+    /// <summary>档案表总页数（至少 1）。</summary>
+    private int ProfilePageCount =>
+        Math.Max(1, (Profiles.Count + _profilePageSize - 1) / _profilePageSize);
+
+    /// <summary>
+    /// 重算过滤结果：序号 / 角色 / 职业 / 地图 / 状态 / 最近动作 / 最后错误，
     /// 任意字段包含关键字即命中（忽略大小写）。
     /// </summary>
-    private IEnumerable<BotSnapshot> FilteredRows
+    private void RecomputeFilteredRows()
     {
-        get
-        {
-            if (string.IsNullOrWhiteSpace(_botFilter)) return Rows;
+        // 只显示在线（2026-11-30 用户要求）：用快照里的 IsOnline 布尔，不要比字符串 ——
+        // Phase 显示的是中文（"在线"），拿 "Online" 去比永远不命中，列表会全空。
+        IEnumerable<BotSnapshot> source = _onlineOnly
+            ? Rows.Where(r => r.IsOnline)
+            : Rows;
 
+        if (!string.IsNullOrWhiteSpace(_botFilter))
+        {
             string q = _botFilter.Trim();
 
-            return Rows.Where(r =>
+            source = source.Where(r =>
                 r.Seq.ToString().Contains(q, StringComparison.OrdinalIgnoreCase)
                 || (r.CharacterName ?? string.Empty).Contains(q, StringComparison.OrdinalIgnoreCase)
                 || ClassText(r.ClassName ?? string.Empty).Contains(q, StringComparison.OrdinalIgnoreCase)
@@ -1390,8 +1514,61 @@
                 || (r.TeamText ?? string.Empty).Contains(q, StringComparison.OrdinalIgnoreCase)
                 || (r.LastError ?? string.Empty).Contains(q, StringComparison.OrdinalIgnoreCase));
         }
+
+        _filteredRows = source.ToList();
+
+        ClampPage();
+    }
+
+    /// <summary>
+    /// 把页码夹回有效范围。过滤后条数变少 / 假人下线时，页码可能超出总页数 ——
+    /// 不夹的话表格会显示空白，看起来像「数据没了」。
+    /// </summary>
+    private void ClampPage()
+    {
+        if (_page > PageCount) _page = PageCount;
+        if (_page < 1) _page = 1;
+
+        if (_profilePage > ProfilePageCount) _profilePage = ProfilePageCount;
+        if (_profilePage < 1) _profilePage = 1;
+    }
+
+    /// <summary>筛选条件变化：立刻重算（不等下一次 3 秒刷新）。</summary>
+    private void OnFilterChanged()
+    {
+        _page = 1;   // 换筛选条件回到第一页，否则可能落在空页上
+        RecomputeFilteredRows();
+    }
+
+    /// <summary>清空过滤关键字（回到第一页）。</summary>
+    private void ClearFilter()
+    {
+        _botFilter = string.Empty;
+        OnFilterChanged();
+    }
+
+    /// <summary>切页。</summary>
+    private void GoPage(int page)
+    {
+        _page = Math.Clamp(page, 1, PageCount);
+    }
+
+    /// <summary>切档案表页码。</summary>
+    private void GoProfilePage(int page)
+    {
+        _profilePage = Math.Clamp(page, 1, ProfilePageCount);
+    }
+
+    /// <summary>改每页行数（实时表），并回到第一页。</summary>
+    private void SetPageSize(int size)
+    {
+        _pageSize = Math.Max(1, size);
+        _page = 1;
     }
     private BotOverview Overview { get; set; } = BotOverview.Empty;
+
+    /// <summary>假人列表「只显示在线」开关（2026-11-30 用户要求）。默认关 = 显示全部。</summary>
+    private bool _onlineOnly;
 
     /// <summary>性能指标（P4-5）：帧耗时 / 熔断状态 / 跨图与发言计数。</summary>
     private BotPerf Perf { get; set; } = BotPerf.Empty;
@@ -1519,6 +1696,15 @@
     private int _nameCount;
     private int _chatCount;
 
+    /// <summary>
+    /// 下一次读 names.txt / chat.txt 统计的时间（P3，2026-12-01）。
+    /// <para>
+    /// `BotData.Names()` 与 `BotChat.Count` 内部都要 `File.Exists` + `GetLastWriteTimeUtc`，
+    /// 页面每 2 秒调一次纯属白烧；这两个文件只有运营手工编辑才会变。
+    /// </para>
+    /// </summary>
+    private DateTime _nextDataFilesCheck = DateTime.MinValue;
+
     private string[] _logLines = Array.Empty<string>();
 
     #region P5-6 运行日志筛选与暂停
@@ -1543,6 +1729,15 @@
 
     /// <summary>上一次刷新时的日志总条数，用来算暂停期间新增了多少。</summary>
     private int _logLastTotal;
+
+    /// <summary>
+    /// 已消费的日志版本号（P1，2026-12-01）。
+    /// <para>
+    /// 与 <see cref="LogBufferService"/> 的版本号相同就跳过整段过滤 ——
+    /// 日志量涨到 52 行/秒之后，每 2 秒扫一遍 2000 行是页面卡顿的主因。
+    /// </para>
+    /// </summary>
+    private int _logSourceVersion = -1;
 
     /// <summary>序号下拉的候选项（当前在线的假人 + 正在筛的那个）。</summary>
     private int[] _logSeqOptions = Array.Empty<int>();
@@ -1781,17 +1976,25 @@
         Refresh();
         LoadWatermark();
 
-        // 首屏就把假人档案拉出来（走游戏线程排队）。
-        // 之前只靠刷新循环里的第 0 个 tick 去取，而 SSR 预渲染那一刻 Profiles 必然是空数组 ——
-        // 于是首屏永远显示「还没有假人档案」，看起来就像表坏了（2026-11-13 排查）。
-        Profiles = await Admin.GetProfilesAsync();
-
         // 地图下拉只在首屏取一次（244 条，静态数据）。
         _mapOptions = Admin.MapOptions().ToArray();
 
         if (_mapOptions.Length > 0) _teleportMapIndex = _mapOptions[0].Index;
 
-        // 深链直接开详情（/bots?detail=5）。
+        // P4（2026-12-01 性能优化）：**假人档案不再在首屏 await**。
+        //
+        // `GetProfilesAsync` 走 `SEnvir.InvokeOnGameThreadAsync` 排队进游戏线程，
+        // 而游戏线程现在被 100 个假人 + 52 行/秒日志占着，排队时间被拉长 ——
+        // 首屏在这里干等，用户感受就是「点 AI 假人要反应一会才切换」。
+        //
+        // 现在：先渲染页面骨架（快照/性能卡都是内存读，立刻有内容），档案由下面的
+        // 刷新循环第 0 个 tick 补上（`RefreshLoopAsync` 每 5 tick 拉一次，第 0 tick 就拉）。
+        // 顺带：之前「首屏永远显示还没有假人档案」的老问题（2026-11-13）也不会回来 ——
+        // 骨架里档案表有独立的空状态提示，档案一到就自动刷出来。
+        _ = LoadProfilesAsync();
+
+        // 深链直接开详情（/bots?detail=5）。这条要 await —— 用户明确要的是详情弹窗，
+        // 不打开就等于「点了没反应」。
         if (DetailSeq.HasValue && DetailSeq.Value > 0)
         {
             _detailOpen = true;
@@ -1804,6 +2007,36 @@
 
         _refreshCts = new CancellationTokenSource();
         _ = RefreshLoopAsync(_refreshCts.Token);
+    }
+
+    /// <summary>
+    /// 后台线程拉假人档案并刷到界面（P4，2026-12-01）。
+    /// <para>
+    /// 首屏不 await 它 —— 它要走游戏线程排队，游戏线程忙的时候会把首屏拖成白屏。
+    /// 拉回来之后用 <see cref="ComponentBase.InvokeAsync(Action)"/> 回到渲染上下文再赋值。
+    /// </para>
+    /// </summary>
+    private async Task LoadProfilesAsync()
+    {
+        try
+        {
+            IReadOnlyList<BotProfileRow> profiles = await Admin.GetProfilesAsync();
+
+            await InvokeAsync(() =>
+            {
+                Profiles = profiles;
+
+                // 档案条数变了 → 页码可能越界（比如从 49 条变 0 条时停在「第 3 页」会空白）。
+                ClampPage();
+
+                StateHasChanged();
+            });
+        }
+        catch
+        {
+            // 档案拉取失败不能影响页面本身（表里会显示空状态 + 错误提示）。
+            // 异常细节由 BotAdminService 记进日志（LastProfileError）。
+        }
     }
 
     protected override async Task OnAfterRenderAsync(bool firstRender)
@@ -1906,23 +2139,59 @@
         Overview = Admin.GetOverview();
         Perf = Admin.GetPerf();
 
-        var files = Admin.DataFiles();
-        _namesPath = files.Path;
-        _nameCount = files.Count;
-        _chatCount = files.ChatCount;
+        // P3（2026-12-01 性能优化）：`DataFiles()` 每次都要 `File.Exists` + `GetLastWriteTimeUtc`
+        // 各两次（names.txt / chat.txt），而页面每 2 秒刷一次 —— 纯粹白烧。
+        // 这两个文件只有运营手工编辑才会变，30 秒查一次足够（热加载窗口本来也是 5 秒级）。
+        if (DateTime.UtcNow >= _nextDataFilesCheck)
+        {
+            _nextDataFilesCheck = DateTime.UtcNow.AddSeconds(30);
+
+            var files = Admin.DataFiles();
+            _namesPath = files.Path;
+            _nameCount = files.Count;
+            _chatCount = files.ChatCount;
+        }
+
+        // 2026-12-01：快照换了新引用 → 重算过滤结果（分页数据源）。
+        // 放在这里而不是渲染时算：原来 FilteredRows 是「每次访问都重算」的 LINQ 属性，
+        // 页面里被引用 2 次（计数 + 遍历），每 3 秒白跑两遍 100 条 × 10 字段的 Contains。
+        RecomputeFilteredRows();
 
         // 日志只在「运行日志」tab 打开时才过滤，别在别的 tab 白烧 CPU。
         if (_tab == TabLogs) RefreshLogs();
     }
 
-    private void RefreshLogs()
+    /// <summary>
+    /// 按当前筛选条件重算日志列表。
+    /// <para>
+    /// <b>版本号短路只反映「日志内容有没有变」，不反映「筛选条件有没有变」</b> ——
+    /// 用户改下拉/输关键字时必须传 <paramref name="force"/> = true，
+    /// 否则版本号相同会直接跳过，筛选看起来像没生效。
+    /// </para>
+    /// </summary>
+    /// <param name="force">true = 忽略版本号，强制重新过滤（筛选条件变化、从暂停恢复时用）。</param>
+    private void RefreshLogs(bool force = false)
     {
-        IReadOnlyList<string> all = Logs.GetSystemLogs();
+        // P1 + P2（2026-12-01 性能优化）：
+        //
+        // 原来这里是 `Logs.GetSystemLogs()`（lock + ToArray 2000 行）再
+        // `.Where(x => x.Contains("BOT#") || x.Contains("BOT "))` —— 每 2 秒一遍。
+        // 日志量从「几行/秒」涨到 52 行/秒之后，这段成了页面卡顿的直接原因
+        // （用户报「点 AI 假人要反应一会才切换」）。
+        //
+        // 现在：① BOT 行由 LogBufferService 在 Drain 时预筛好；
+        //       ② 版本号没变就直接复用上一次的结果，连数组都不复制。
+        if (force) _logSourceVersion = -1;
 
-        // 先粗筛出假人日志，再按开关细分。粗筛结果的总数用于算「暂停期间新增」。
-        List<string> bot = all
-            .Where(x => x.Contains("BOT#", StringComparison.Ordinal) || x.Contains("BOT ", StringComparison.Ordinal))
-            .ToList();
+        if (!Logs.TryGetSystemBotLogs(ref _logSourceVersion, out IReadOnlyList<string> fresh))
+        {
+            // 内容没变（没有新日志）：什么都不用做。
+            // 暂停状态下 `_logPending` 也不该动 —— 它记的是「暂停以来新增了几条」，
+            // 没有新增就保持原值。
+            return;
+        }
+
+        List<string> bot = fresh as List<string> ?? fresh.ToList();
 
         if (_logPaused)
         {
@@ -1977,7 +2246,9 @@
         if (_logPaused) return;
 
         // 恢复滚动：一次性追平（RefreshLogs 会清掉 _logPending）。
-        RefreshLogs();
+        // 必须 force —— 暂停期间版本号已经跟着前进过了，不强制的话会被短路跳过，
+        // 界面停在暂停那一刻的内容上，看起来像「恢复滚动没反应」。
+        RefreshLogs(true);
     }
 
     private async Task RefreshLoopAsync(CancellationToken token)
@@ -1988,7 +2259,10 @@
         {
             try
             {
-                await Task.Delay(2000, token);
+                // 2026-12-01 页面卡顿优化（方案 2）：2 秒 → 3 秒。
+                // 实时表 100 行 × 20 列 + 400 个按钮，每 2 秒 diff 一次太密；
+                // 3 秒对运营看状态足够，diff 开销直接降 1/3。
+                await Task.Delay(3000, token);
 
                 // 档案要遍历全部假人账号读库，比在线快照重 —— 每 5 个 tick（10 秒）刷一次就够了。
                 bool refreshProfiles = tick++ % 5 == 0;
@@ -2001,7 +2275,7 @@
                 {
                     if (refreshProfiles) Profiles = profiles;
 
-                    Refresh();
+                    Refresh();          // 内部会 RecomputeFilteredRows() + ClampPage()
                     StateHasChanged();
                 });
 

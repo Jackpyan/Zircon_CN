@@ -8,6 +8,14 @@ using System.Security.Claims;
 namespace Server.Web.Services;
 
 /// <summary>假人总览（后台首屏那一排卡片用的聚合值）。</summary>
+/// <summary>
+/// 单个职业的在线数 / 配额（2026-11-30 用户要求：后台显示「各职业当前在线 / 配额」）。
+/// </summary>
+/// <param name="Name">职业中文名（战士 / 刺客 / 道士 / 法师）。</param>
+/// <param name="Online">当前在线人数。</param>
+/// <param name="Quota">配额上限；<c>-1</c> = 未启用配额（配置留空或格式错误）。</param>
+public sealed record BotClassStat(string Name, int Online, int Quota);
+
 public sealed record BotOverview(
     bool SchedulerStarted,
     bool Enabled,
@@ -29,10 +37,12 @@ public sealed record BotOverview(
     int NearOverweight,
     long GoldEarned,
     long GoldPerHour,
-    DateTime SnapshotAt)
+    DateTime SnapshotAt,
+    IReadOnlyList<BotClassStat> ClassStats)
 {
     /// <summary>首屏还没取到快照时的占位值（页面初始化用）。</summary>
-    public static BotOverview Empty { get; } = new(false, false, 0, 0, 0, 0, 0, 0, false, 0, 0, 0, 0, 0, 0, -1, 0, 0, 0, 0, DateTime.MinValue);
+    public static BotOverview Empty { get; } = new(false, false, 0, 0, 0, 0, 0, 0, false, 0, 0, 0, 0, 0, 0, -1, 0, 0, 0, 0, DateTime.MinValue,
+        new[] { new BotClassStat("战士", 0, -1), new BotClassStat("刺客", 0, -1), new BotClassStat("道士", 0, -1), new BotClassStat("法师", 0, -1) });
 
     /// <summary>存活率文本：没有样本时显示 <c>—</c>，而不是 0%（0% 会被误读成「全死光了」）。</summary>
     public string SurvivalRateText => SurvivalRate >= 0 ? $"{SurvivalRate}%" : "—";
@@ -287,7 +297,35 @@ public sealed class BotAdminService(AdminAuditService audit, RuntimeDataService 
             totals.NearOverweight,
             totals.GoldEarned,
             totals.GoldPerHour,
-            totals.SnapshotAt);
+            totals.SnapshotAt,
+            BuildClassStats());
+    }
+
+    /// <summary>
+    /// 各职业「在线 / 配额」（2026-11-30 用户要求）。
+    /// <para>
+    /// 展示顺序按配置串的写法：战士 / 刺客 / 道士 / 法师；
+    /// 内部索引按 <c>MirClass</c> 值（战士0 / 法师1 / 道士2 / 刺客3），这里做一次换序。
+    /// </para>
+    /// </summary>
+    private static IReadOnlyList<BotClassStat> BuildClassStats()
+    {
+        // P5（2026-12-01）：读每秒算好的缓存字段，不再每次遍历 Session / 重建 BotOptions。
+        int[] online = BotRoster.ClassOnlineCached;
+        int[] quota = BotRoster.ClassQuotaCached;
+
+        if (online == null || online.Length < 4)
+            return Array.Empty<BotClassStat>();
+
+        int QuotaOf(int cls) => quota != null && cls < quota.Length ? quota[cls] : -1;
+
+        return new[]
+        {
+            new BotClassStat("战士", online[(int)MirClass.Warrior], QuotaOf((int)MirClass.Warrior)),
+            new BotClassStat("刺客", online[(int)MirClass.Assassin], QuotaOf((int)MirClass.Assassin)),
+            new BotClassStat("道士", online[(int)MirClass.Taoist], QuotaOf((int)MirClass.Taoist)),
+            new BotClassStat("法师", online[(int)MirClass.Wizard], QuotaOf((int)MirClass.Wizard)),
+        };
     }
 
     public BotSnapshot[] GetSnapshot() => BotRoster.Snapshot();
