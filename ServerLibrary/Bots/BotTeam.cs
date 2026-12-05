@@ -158,6 +158,21 @@ namespace Server.Bots
             Assembled = false;
             SetPhase(BotTeamPhase.Assembling);
 
+            // P150（2026-12-05 生产实测，**关键修复**）：**必须重置集合截止时间**。
+            //
+            // 现场（BOT#28，12:35:28）：
+            //   队伍中途补给：触发（计荷 卷0），全队回城
+            //   组队选图：Lv45~49 → 随机选中 祖玛神殿4层[36]（原 祖玛神殿2层）
+            //   [TEAM-ASSEMBLE] 集合超时（300 秒），就绪 0/6 人（自己未就绪），先出发   ← ★ 立即又出发
+            //   带队前往 祖玛神殿4层[36]
+            //
+            // 根因：`AssembleDeadline` 还是**上一个集合周期留下的过期时间** →
+            // `ProcessTeamLead` 的 `if (Now >= AssembleDeadline)` 立即命中 → `MarkAssembled()` →
+            // `Assembled` 又变 true → 全队**根本没回城**（10 分钟后又触发同一条）。
+            //
+            // 现在：重置为「现在 + 5 分钟」，给全队足够时间回城 + 卖货 + 修理 + 补给。
+            AssembleDeadline = SEnvir.Now.AddMinutes(5);
+
             for (int i = 0; i < Members.Count; i++)
             {
                 BotBrain m = Members[i];
