@@ -3036,19 +3036,23 @@ namespace Server.Bots
                         // 这时候不能原地站着（2026-11-18 用户现场：「没蓝也不反击」），
                         // 落到下面的走位/平砍分支贴脸砍 —— 道士平砍是能打死怪的。
                         // 有蓝药还留在原地等，是因为下一拍就会喝药，不用白跑一趟。
-                        // P147-A（2026-12-05 用户定案）：**组队时冷却期间平砍；单刷保持放风筝**。
+                        // P147-A（2026-12-05 用户定案，两次修正后的最终版）：
+                        // **法师 / 道士无论单刷还是组队都不平砍**，只用原来的放风筝打法。
                         //
                         // 用户原话 ①：「技能冷却时间平砍，能释放技能就释放，不能就平砍，总比站着挨打强。」
-                        // 用户原话 ②（2026-12-05 10:20）：「**单刷法师/道士不能平砍，只用原来的放风筝打法**。」
+                        // 用户原话 ②：「单刷法师/道士不能平砍，只用原来的放风筝打法。」
+                        // 用户原话 ③（10:22）：「**不管是组队还是单刷法师/道士不能平砍**，只用放风筝。」
                         //
-                        // 所以：**只在组队（Team != null）时平砍**；单刷保持原行为（等冷却，继续放风筝）。
+                        // 所以：只有**战士 / 刺客**（近战）在冷却期间平砍；法师 / 道士一律等冷却（放风筝）。
                         if (BotActions.CountPotion(_player, Stat.Mana) > 0)
                         {
+                            bool melee = _player.Class == MirClass.Warrior || _player.Class == MirClass.Assassin;
+
                             LastDetail = string.Format("等 {0} 冷却（蓝 {1}/{2}）{3}",
                                 BotText.Magic(attack), _player.CurrentMP, _player.Stats[Stat.Mana],
-                                Team != null ? "，先平砍" : "");
+                                melee ? "，先平砍" : "");
 
-                            if (Team != null)
+                            if (melee)
                                 BotActions.TryAttack(_player, monster);
 
                             return;
