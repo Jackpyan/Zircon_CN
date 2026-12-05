@@ -1945,6 +1945,73 @@ namespace Server.Bots
         }
 
 
+        /// <summary>
+        /// 队伍中途补给检测（P149，2026-12-05 用户定案）。
+        /// <para>只统计**本队成员**，任一条件满足返回原因字符串（null = 不需要补给）。</para>
+        /// <para>
+        /// 条件（用户定案，阈值固定）：
+        /// <list type="bullet">
+        /// <item>任一战士 红药 &lt; 20</item>
+        /// <item>2 个道士 蓝药同时 &lt; 20</item>
+        /// <item>2 个道士 毒/符同时 &lt; 500</item>
+        /// <item>2 个法师 蓝药同时 &lt; 20</item>
+        /// <item>任一成员 回城卷 &lt; 2</item>
+        /// </list>
+        /// </para>
+        /// </summary>
+        private string CheckMidRestock(BotTeam team)
+        {
+            int warriorLowHp = 0;
+            int taoistLowMp = 0;
+            int taoistLowAmmo = 0;
+            int wizardLowMp = 0;
+            string lowScroll = null;
+
+            for (int i = 0; i < team.Members.Count; i++)
+            {
+                BotBrain m = team.Members[i];
+                PlayerObject p = m?.Player;
+
+                if (p == null || p.Dead) continue;
+
+                int hp = BotActions.CountPotion(p, Stat.Health);
+                int mp = BotActions.CountPotion(p, Stat.Mana);
+                int scroll = BotActions.CountTownScroll(p);
+
+                if (scroll < 2 && lowScroll == null)
+                    lowScroll = string.Format("{0} 卷{1}", p.Name, scroll);
+
+                switch (p.Class)
+                {
+                    case MirClass.Warrior:
+                        if (hp < 20) warriorLowHp++;
+                        break;
+
+                    case MirClass.Taoist:
+                        if (mp < 20) taoistLowMp++;
+
+                        if (BotSkills.CountAmmoStock(p, EquipmentSlot.Poison) < 500
+                            || BotSkills.CountAmmoStock(p, EquipmentSlot.Amulet) < 500)
+                        {
+                            taoistLowAmmo++;
+                        }
+                        break;
+
+                    case MirClass.Wizard:
+                        if (mp < 20) wizardLowMp++;
+                        break;
+                }
+            }
+
+            if (warriorLowHp >= 1) return string.Format("战士红药低 {0} 人", warriorLowHp);
+            if (taoistLowMp >= 2) return string.Format("道士蓝药低 {0} 人", taoistLowMp);
+            if (taoistLowAmmo >= 2) return string.Format("道士毒/符低 {0} 人", taoistLowAmmo);
+            if (wizardLowMp >= 2) return string.Format("法师蓝药低 {0} 人", wizardLowMp);
+            if (lowScroll != null) return string.Format("回城卷不足：{0}", lowScroll);
+
+            return null;
+        }
+
         /// <summary>法师魔法盾：没有盾就补，2 秒检查一次（盾是法师唯一保命手段）。</summary>
         private bool EnsureMagicShield()
         {
@@ -2141,6 +2208,94 @@ namespace Server.Bots
             MapInfo destination = team.DestinationMap;
 
             if (destination == null) return false;
+
+            // P149（2026-12-05 用户定案）：**队伍出发后中途补给**。
+            //
+            // 背景：`tryRestock`（ProcessSurvival）对「队长带队中 / 队员」一律 false →
+            // 出发后谁都不会回城补给 → 打 3~4 小时后药/符耗尽、卷见底，只能硬扛到死。
+            //
+            // 现在：在**目的地图刷怪时**按用户定案的条件检测（战士红<20 / 2道士蓝<20 /
+            // 2道士毒符<500 / 2法师蓝<20 / 任一卷<2）→ 触发后 `MarkUnassembled`，
+            // 全队走 `ProcessTeamAssemble` 的 ①（有卷烧卷回城）→ 回收 → 修理 → 补给 → 补人 → 再出发。
+            //
+            // 冷却：触发时设 10 分钟、补给完成（`MarkAssembled`）再设 10 分钟 —— 双保险防循环。
+            if (team.Assembled
+                && SEnvir.Now >= team.NextMidRestockCheckAt
+                && SEnvir.Now >= team.NextMidRestockAt)
+            {
+                team.NextMidRestockCheckAt = SEnvir.Now.AddSeconds(30);
+
+                string midRestockReason = CheckMidRestock(team);
+
+                if (midRestockReason != null)
+                {
+                    team.NextMidRestockAt = SEnvir.Now.AddMinutes(10);
+
+                    BotLog.Info(Profile.Seq, string.Format(
+                        "队伍中途补给：触发（{0}），全队回城（10 分钟内不再触发）", midRestockReason));
+
+                    team.MarkUnassembled();
+
+                    return true;
+                }
+            }
+
+            // P148 诊断（2026-12-05 用户要求，**验证完删除**）：
+            // 记录**本队全部成员**的红/蓝/毒/符/回城卷/背包空格。
+            // 只在「任一队员低于补给阈值」时打印（60 秒节流），正常时不产生日志。
+            //
+            // 阈值与补给触发一致：红 <20、蓝 <20（法师/道士）、毒/符 <1000（AmmoRestockLow）。
+            if (SEnvir.Now >= team.NextMemberSupplyProbeAt)
+            {
+                team.NextMemberSupplyProbeAt = SEnvir.Now.AddSeconds(60);
+
+                bool anyLow = false;
+                System.Text.StringBuilder sb = new System.Text.StringBuilder();
+
+                foreach (BotBrain m in team.Members)
+                {
+                    PlayerObject p = m?.Player;
+
+                    if (p == null) continue;
+
+                    int hp = BotActions.CountPotion(p, Stat.Health);
+                    int mp = BotActions.CountPotion(p, Stat.Mana);
+                    int poison = BotSkills.CountAmmoStock(p, EquipmentSlot.Poison);
+                    int amulet = BotSkills.CountAmmoStock(p, EquipmentSlot.Amulet);
+                    int scroll = BotActions.CountTownScroll(p);
+                    int slots = BotPerception.FreeInventorySlots(p);
+
+                    bool ranged = p.Class == MirClass.Wizard || p.Class == MirClass.Taoist;
+
+                    // P148 修正（2026-12-05 数据实测）：**毒/符只对道士有意义**。
+                    // 首轮 35 条数据里，法师/战士/刺客 全是「毒0 符0」→ 被误判为低 →
+                    // 每队每分钟都打一条（其实他们根本不用护身符）。
+                    // `AmmoCost` 表里消耗护身符/毒药的技能**全是道士的**（见 BotSkills.cs:68）。
+                    bool usesAmmo = p.Class == MirClass.Taoist;
+
+                    if (hp < 20
+                        || (ranged && mp < 20)
+                        || (usesAmmo && (poison < 1000 || amulet < 1000)))
+                    {
+                        anyLow = true;
+                    }
+
+                    string cls = p.Class switch
+                    {
+                        MirClass.Warrior => "战士",
+                        MirClass.Wizard => "法师",
+                        MirClass.Taoist => "道士",
+                        MirClass.Assassin => "刺客",
+                        _ => p.Class.ToString(),
+                    };
+
+                    sb.Append(string.Format("{0}({1} Lv{2}) 红{3} 蓝{4} 毒{5} 符{6} 卷{7} 空格{8}｜",
+                        p.Name, cls, p.Level, hp, mp, poison, amulet, scroll, slots));
+                }
+
+                if (anyLow)
+                    BotLog.Info(Profile.Seq, string.Format("[队伍补给] T{0} {1}", team.Number, sb));
+            }
 
             // 2026-11-27 用户定案：**进入洞穴区（目标图及其相邻层）就必须等齐**。
             // 不管 1 层还是 2 层，只要一进这种图，必须「全员同图 + 距队长 ≤18 格」才继续（边打边走）。

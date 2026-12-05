@@ -90,6 +90,9 @@ namespace Server.Bots
         /// <summary>下次允许补人的时刻（P132-②，30 秒节流）。</summary>
         public DateTime NextRecruitAt { get; set; }
 
+        /// <summary>「队伍补给快照」的下次打印时刻（P148 诊断，60 秒节流，验证完删）。</summary>
+        public DateTime NextMemberSupplyProbeAt { get; set; }
+
 
         public DateTime CreatedAt { get; private set; }
 
@@ -127,11 +130,54 @@ namespace Server.Bots
         /// <summary>集合截止时间：到点还没齐就带着已到的人出发（不能无限等）。</summary>
         public DateTime AssembleDeadline { get; set; }
 
+        /// <summary>
+        /// 中途补给的冷却时刻（P149，2026-12-05 用户定案 10 分钟）。
+        /// <para>
+        /// 触发时设一次、补给完成（<see cref="MarkAssembled"/>）再设一次 —— 双保险，
+        /// 防止「补给完刚出发就再次触发 → 回城 → 补给」的循环。
+        /// </para>
+        /// </summary>
+        public DateTime NextMidRestockAt { get; set; }
+
+        /// <summary>中途补给的检测节流（30 秒，避免每帧遍历成员）。</summary>
+        public DateTime NextMidRestockCheckAt { get; set; }
+
+        /// <summary>
+        /// 撤销「已集合」（P149 中途补给用）。
+        /// <para>
+        /// 清 `Assembled` + 全队 `TeamReady`，让 `ProcessTeamAssemble` 重新跑一遍
+        /// （回收 → 修理 → 补给 → 等待）。
+        /// </para>
+        /// <para>
+        /// <b>不清 `AssembleMap`</b>：全队刚烧卷回城，保留上次的集合图能让所有人回同一个城；
+        /// 清掉会触发 `ResolveAssembleMap` 按 BindPoint 重算，成员绑定城分散时会跨城。
+        /// </para>
+        /// </summary>
+        public void MarkUnassembled()
+        {
+            Assembled = false;
+            SetPhase(BotTeamPhase.Assembling);
+
+            for (int i = 0; i < Members.Count; i++)
+            {
+                BotBrain m = Members[i];
+
+                if (m == null) continue;
+
+                m.ResetTeamAssemble();
+            }
+
+            AssembleMapAt = SEnvir.Now;      // 只重置计时，保留 AssembleMap
+        }
+
         /// <summary>标记集合完成（人齐 / 超时强制）。</summary>
         public void MarkAssembled()
         {
             Assembled = true;
             SetPhase(BotTeamPhase.Traveling);
+
+            // P149：补给完成 → 从「现在」起算 10 分钟再允许中途补给（用户定案「补给后重置冷却」）
+            NextMidRestockAt = SEnvir.Now.AddMinutes(10);
 
             NoteAssembled();
 
