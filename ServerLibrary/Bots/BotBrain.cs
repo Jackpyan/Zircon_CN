@@ -693,6 +693,10 @@ namespace Server.Bots
         /// </summary>
         public DateTime TeamRejoinCooldown { get; set; }
 
+        /// <summary>「免疫换目标」日志节流（P147-C）。</summary>
+        private DateTime _nextImmuneSwitchLog;
+
+
         /// <summary>
         /// 选点诊断（P133，2026-12-03 用户要求，**验证完删除**）：
         /// 上一次选中的点 + 时刻，用来判断「选点后有没有真的走到」。
@@ -2980,13 +2984,29 @@ namespace Server.Bots
                         BotActions.CountPotion(_player, Stat.Mana))
                     : null;
 
-                // P85 诊断（2026-12-01）：**道士为什么没有攻击技能**。
+                // P147-C（2026-12-05 用户定案）：**目标对所有技能免疫 → 换目标，不硬啃**。
                 //
-                // 现场：4 个道士里 3 个是 12 级，而道士第一个远程攻击技能「灵魂火符」
-                // （<c>ExplosiveTalisman</c>）门槛是 **13 级**（tools/magicq 查库确认）——
-                // 12 级道士除了 7 级治愈术、12 级施毒术之外，攻击表里**一个技能都学不了**。
-                // 所以他们本来就只能平砍。这条日志把「等级 / 已学攻击技能数 / 弹药」一次打清楚，
-                // 下次再看到道士站桩，能立刻区分是「等级不够」还是「技能有了但放不出」。
+                // 现场（P146 钩子）：刺客唯一的 `HellFire`（火）被目标火抗 10 免疫 →
+                // `attack=None` → 只能平砍（对免疫怪伤害极低）。
+                // 用户要求「平砍+技能」是保底，但**能换目标就该换**（平砍打不动就是浪费时间）。
+                // P147-C：**只在组队时主动换目标**。单刷的 `FindHuntTarget` 本来就会挑不免疫的怪，
+                // 这里再 SetTarget(null) 反而会打断单刷的「放风筝」节奏（2026-12-05 用户要求）。
+                if (attack == MagicType.None
+                    && Team != null
+                    && BotSkills.IsImmuneToAll(_player, monster)
+                    && SEnvir.Now >= _nextImmuneSwitchLog)
+                {
+                    _nextImmuneSwitchLog = SEnvir.Now.AddSeconds(30);
+
+                    BotLog.Info(Profile.Seq, string.Format(
+                        "目标 {0} 对 {1} 全部攻击技能免疫，换目标（原来会平砍硬啃）",
+                        MonsterName(monster), _player.Class));
+
+                    SetTarget(null);
+
+                    return;
+                }
+
                 if (attack == MagicType.None && _player.Class == MirClass.Taoist
                     && SEnvir.Now >= _nextTaoistDiagLog)
                 {
@@ -3016,9 +3036,21 @@ namespace Server.Bots
                         // 这时候不能原地站着（2026-11-18 用户现场：「没蓝也不反击」），
                         // 落到下面的走位/平砍分支贴脸砍 —— 道士平砍是能打死怪的。
                         // 有蓝药还留在原地等，是因为下一拍就会喝药，不用白跑一趟。
+                        // P147-A（2026-12-05 用户定案）：**组队时冷却期间平砍；单刷保持放风筝**。
+                        //
+                        // 用户原话 ①：「技能冷却时间平砍，能释放技能就释放，不能就平砍，总比站着挨打强。」
+                        // 用户原话 ②（2026-12-05 10:20）：「**单刷法师/道士不能平砍，只用原来的放风筝打法**。」
+                        //
+                        // 所以：**只在组队（Team != null）时平砍**；单刷保持原行为（等冷却，继续放风筝）。
                         if (BotActions.CountPotion(_player, Stat.Mana) > 0)
                         {
-                            LastDetail = string.Format("等 {0} 冷却（蓝 {1}/{2}）", BotText.Magic(attack), _player.CurrentMP, _player.Stats[Stat.Mana]);
+                            LastDetail = string.Format("等 {0} 冷却（蓝 {1}/{2}）{3}",
+                                BotText.Magic(attack), _player.CurrentMP, _player.Stats[Stat.Mana],
+                                Team != null ? "，先平砍" : "");
+
+                            if (Team != null)
+                                BotActions.TryAttack(_player, monster);
+
                             return;
                         }
                     }
@@ -7990,7 +8022,17 @@ namespace Server.Bots
                 // 槽受 StackSize 限制装不下 10000，剩下的在背包里（2026-11-18）。
                 int have = BotSkills.CountAmmoStock(_player, slot);
 
-                if (have >= AmmoTarget) continue;
+                // P147-B（2026-12-05 数据实测）：**装备槽空也要补装，即使库存满**。
+                //
+                // 现场（P146 钩子 70 条）：道士全部技能 `弹False`，而补给日志是
+                //   `BOT#27 补给：买护身符 3044 份（现有 符10000/毒10000）` —— **库存满**。
+                // 根因：`HasAmmo` 只查 `player.Equipment[slot]`（装备槽），不查背包；
+                // 库存满 → 这里 `continue` → 不触发补装 → 槽一直是空的。
+                //
+                // 现在：库存够但**装备槽 < 100** 也算「需要补给」，让补给流程顺手补装。
+                int equip = BotSkills.CountEquip(_player, slot);
+
+                if (have >= AmmoTarget && equip >= 100) continue;
 
                 if (slot == EquipmentSlot.Amulet) needAmulet = true;
                 else needPoison = true;

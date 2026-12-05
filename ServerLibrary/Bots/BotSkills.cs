@@ -754,6 +754,35 @@ namespace Server.Bots
             return ChooseBest(list);
         }
 
+        /// <summary>
+        /// 这个玩家**所有已学的攻击技能**对这个目标是否全部免疫（P147-C，2026-12-05）。
+        /// <para>
+        /// 现场（P146 钩子 70 条）：刺客唯一的攻击技能 `HellFire`（火）被目标火抗 10 完全免疫，
+        /// `PickAttack` 返回 `None` → 只能平砍（对免疫怪伤害极低）或站着。
+        /// 现在 `ProcessFight` 用本方法判断「换目标」而不是死磕。
+        /// </para>
+        /// </summary>
+        public static bool IsImmuneToAll(PlayerObject player, MonsterObject target)
+        {
+            if (player?.Character == null || target?.Stats == null) return false;
+
+            bool any = false;
+
+            foreach (MagicType type in AttackSkillsOf(player.Class))
+            {
+                if (!player.GetMagic(type, out MagicObject magic)) continue;
+
+                any = true;
+
+                Element element = magic.GetElement(Element.None);
+                int res = target.Stats.GetResistanceValue(element);
+
+                if (ResistanceMultiplier(res) > 0) return false;   // 有一个能打就不算全免疫
+            }
+
+            return any;    // 一个攻击技能都没学 → 不算「免疫」（是没技能）
+        }
+
         /// <summary>技能的元素名（中文，日志用）。</summary>
         public static string ElementName(Element element)
         {
