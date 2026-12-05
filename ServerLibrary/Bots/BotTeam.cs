@@ -143,6 +143,15 @@ namespace Server.Bots
         public DateTime NextMidRestockCheckAt { get; set; }
 
         /// <summary>
+        /// 「本次集合是中途补给引起的」标记（P151，2026-12-05）。
+        /// <para>
+        /// 为 true 时 <see cref="MarkAssembled"/> 跳过 `RepickDestinationForLevels` ——
+        /// 补给完继续打**原来的目的地**，不要随机换一张图让全队白跑。
+        /// </para>
+        /// </summary>
+        public bool MidRestockPending { get; set; }
+
+        /// <summary>
         /// 撤销「已集合」（P149 中途补给用）。
         /// <para>
         /// 清 `Assembled` + 全队 `TeamReady`，让 `ProcessTeamAssemble` 重新跑一遍
@@ -173,6 +182,9 @@ namespace Server.Bots
             // 现在：重置为「现在 + 5 分钟」，给全队足够时间回城 + 卖货 + 修理 + 补给。
             AssembleDeadline = SEnvir.Now.AddMinutes(5);
 
+            // P151：标记「本次集合是中途补给引起的」→ MarkAssembled 跳过重选目的地
+            MidRestockPending = true;
+
             for (int i = 0; i < Members.Count; i++)
             {
                 BotBrain m = Members[i];
@@ -186,7 +198,7 @@ namespace Server.Bots
         }
 
         /// <summary>标记集合完成（人齐 / 超时强制）。</summary>
-        public void MarkAssembled()
+        public void MarkAssembled(bool repickDestination = true)
         {
             Assembled = true;
             SetPhase(BotTeamPhase.Traveling);
@@ -194,11 +206,18 @@ namespace Server.Bots
             // P149：补给完成 → 从「现在」起算 10 分钟再允许中途补给（用户定案「补给后重置冷却」）
             NextMidRestockAt = SEnvir.Now.AddMinutes(10);
 
+            // P151：中途补给引起的集合，不重选目的地（继续打原来那张图）
+            if (MidRestockPending)
+                repickDestination = false;
+
+            MidRestockPending = false;
+
             NoteAssembled();
 
             // 2026-11-28 用户定案：**集合完成时按「建议刷怪等级」随机挑目标图**。
             // 构造时只有队长、拿不到全员等级，所以放到这里（全员已就绪）再挑一次。
-            RepickDestinationForLevels();
+            if (repickDestination)
+                RepickDestinationForLevels();
         }
 
         /// <summary>
