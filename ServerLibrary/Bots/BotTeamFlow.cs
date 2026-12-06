@@ -109,6 +109,9 @@ namespace Server.Bots
         /// <summary>「本片清完换点」的时间采样节流（P135：每 5 秒一次，不是每帧）。</summary>
         private DateTime _advanceEmptyCheckAt;
 
+        /// <summary>「补给诊断」的下次打印时刻（P152，验证完删）。</summary>
+        private DateTime _restockProbeAt;
+
 
 
 
@@ -245,9 +248,24 @@ namespace Server.Bots
 
                 _teamStep = TeamAssembleStep.ToCity;
 
-                // 有卷 → 烧（60 秒冷却，避免每帧烧一张）。保留原逻辑：≥60 格才烧由调用方决定，
-                // 这里是「集合流程」所以只要有卷就烧（用户 2026-12-02 确认保留原样，此处未改阈值）。
-                if (SEnvir.Now >= _nextTeamScroll
+                // P154-C（2026-12-06 用户定案）：**距安全区 < 30 格走回去，不烧卷**。
+                //
+                // 背景（7 小时数据）：集合烧卷 **439 次/7 小时（3.7 次/队/小时）** ——
+                // 卷 30 张 8 小时耗尽，中途补给又制造集合 → 卷循环（28 次触发，67% 是「卷不足」）。
+                // 近距离（<30 格）走回去只要 20 秒，烧一张卷不值。
+                //
+                // 保留原行为：≥30 格仍然烧卷（洞穴深处 100+ 格走回去 60 秒+，还被打断）。
+                bool nearSafeZone = false;
+
+                if (_player.CurrentMap?.Info != null)
+                {
+                    Point safeCenter = TownPoint(_player.CurrentMap.Info);
+
+                    nearSafeZone = BotNavigator.Distance(_player.CurrentLocation, safeCenter) <= 30;
+                }
+
+                if (!nearSafeZone
+                    && SEnvir.Now >= _nextTeamScroll
                     && BotActions.CountTownScroll(_player) > 0
                     && BotActions.CanUseTownScrollHere(_player)
                     && BotActions.ItemUseCooldownReady(_player)
@@ -627,7 +645,29 @@ namespace Server.Bots
                 case TeamAssembleStep.Restocking:
                 {
                     // 补给仍走既有买药流程（走 NPC、买红蓝药与回城卷），但**由组队流程决定何时启动**。
-                    if (!NeedTeamRestock())
+                    //
+                    // P152 诊断（2026-12-06 用户要求，**验证完删除**）：
+                    // 现场矛盾 —— 02:12:32 `集合完成（6/6 人）` 时，祝黑娆（法师）蓝药 **0**，
+                    // 但 `NeedTeamRestock` 对「法师蓝 < 20」应返回 true（不完成）。
+                    // 这里每 30 秒打印一次判定所需的全部输入，确认是哪一项与钩子读数不一致。
+                    bool needRestock = NeedTeamRestock();
+
+                    if (SEnvir.Now >= _restockProbeAt)
+                    {
+                        _restockProbeAt = SEnvir.Now.AddSeconds(30);
+
+                        BotLog.Info(Profile.Seq, string.Format(
+                            "[补给诊断] 职业={0} Lv{1} 红={2} 蓝={3} 卷={4} 空格={5} Need={6} State={7} 同图队长={8}",
+                            _player.Class, _player.Level,
+                            BotActions.CountPotion(_player, Stat.Health),
+                            BotActions.CountPotion(_player, Stat.Mana),
+                            BotActions.CountTownScroll(_player),
+                            BotPerception.FreeInventorySlots(_player),
+                            needRestock, State,
+                            team.Leader?.Player?.CurrentMap == _player.CurrentMap));
+                    }
+
+                    if (!needRestock)
                     {
                         _teamStep = TeamAssembleStep.Waiting;
 
@@ -1978,7 +2018,8 @@ namespace Server.Bots
                 int mp = BotActions.CountPotion(p, Stat.Mana);
                 int scroll = BotActions.CountTownScroll(p);
 
-                if (scroll < 2 && lowScroll == null)
+                // P154-A（2026-12-06 用户定案）：阈值 2 → 5（提前一点补给，避免「卷 0 还在打」）
+                if (scroll < 5 && lowScroll == null)
                     lowScroll = string.Format("{0} 卷{1}", p.Name, scroll);
 
                 switch (p.Class)
