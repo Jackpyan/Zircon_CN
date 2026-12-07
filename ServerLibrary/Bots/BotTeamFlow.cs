@@ -1646,6 +1646,27 @@ namespace Server.Bots
                     //
                     // 现在：队长在 `GoHunt` 且距离 >10 格 → **跟着队长走**（保持队形），
                     // 不是站着等。这样队长推进时全队一起移动。
+                    // P156-P0（2026-12-07 用户定案）：**等接敌时先捡身边的东西**。
+                    //
+                    // 现场（12 小时数据）：`等战士接敌` 5046 条（占位置不动 64%），
+                    // 这段时间队员**完全白站** —— 而地上可能就有自己能捡的掉落。
+                    //
+                    // 现在：5 格内（比 LootRadius 8 格小，避免为捡东西跑远掉队）有掉落
+                    // → 进 `Loot` 状态（15 秒上限），捡完回 `GoHunt` 继续等接敌。
+                    if (Team != null && _player.CurrentMap != null)
+                    {
+                        ItemObject nearLoot = BotPerception.FindNearestLoot(_player, 5);
+
+                        if (nearLoot != null)
+                        {
+                            LastDetail = "等接敌间隙捡东西";
+
+                            EnterState(BotState.Loot, "等接敌间隙捡东西", TimeSpan.FromSeconds(15));
+
+                            return true;
+                        }
+                    }
+
                     // 战士还没锁定目标 → 远程不主动开怪（用户定案：战士先动手）。
                     if (State != BotState.GoHunt)
                         EnterState(BotState.GoHunt, "等战士接敌", TimeSpan.FromSeconds(10));

@@ -4113,6 +4113,43 @@ namespace Server.Bots
                 ? BotPerception.FindNearestLootExcluding(_player, LootRadius, _lootExclude)
                 : BotPerception.FindNearestLoot(_player, LootRadius);
 
+            // P156-P1（2026-12-07 用户定案）：**无主掉落让给更近的队友**。
+            // `EnableGroupLoot=True` 时 `Owners == null` 的掉落同队都能捡，
+            // 6 个队员可能同时走向同一个 → 互相挡。这里做「最近者优先」。
+            // 只对**<3 格**生效（远了本来就分散，让来让去反而降低效率）。
+            if (item != null
+                && item.Owners == null
+                && Team != null
+                && BotNavigator.Distance(_player.CurrentLocation, item.CurrentLocation) < 3)
+            {
+                int myDistance = BotNavigator.Distance(_player.CurrentLocation, item.CurrentLocation);
+                bool mateCloser = false;
+
+                for (int i = 0; i < Team.Members.Count; i++)
+                {
+                    BotBrain mate = Team.Members[i];
+
+                    if (mate == null || mate == this || mate.Player == null) continue;
+                    if (mate.Player.CurrentMap != _player.CurrentMap) continue;
+
+                    int mateDistance = BotNavigator.Distance(mate.Player.CurrentLocation, item.CurrentLocation);
+
+                    if (mateDistance < myDistance)
+                    {
+                        mateCloser = true;
+                        break;
+                    }
+                }
+
+                if (mateCloser)
+                {
+                    _lootExclude = item;
+                    _lootExcludeExpire = SEnvir.Now.AddSeconds(5);
+
+                    return;
+                }
+            }
+
             // 普通掉落半径内没有 → 再看远一点有没有金币（2026-11-18 用户现场：地上有金币没捡）。
             // 金币不占格不占重，多跑几格也值；普通掉落不会因此扩大范围。
             if (item == null)
@@ -9495,8 +9532,10 @@ namespace Server.Bots
                 redTarget = redCfg > 0 ? Math.Max(0, Config.BotRestockPotionTargetCount) : 0;
                 blueTarget = blueCfg > 0 ? Math.Max(0, Config.BotRestockPotionTargetCount) : 0;
 
-                lowRed = redTarget / 4;
-                lowBlue = blueTarget / 4;
+                // P155（2026-12-07 用户定案）：**触发阈值固定 20，不随目标瓶数缩放**。
+                // 目标从 750 提到 1500（生命丸/魔法丸零负重），阈值仍固定 20。
+                lowRed = 20;
+                lowBlue = 20;
 
                 return;
             }
