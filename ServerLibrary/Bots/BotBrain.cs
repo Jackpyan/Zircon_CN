@@ -1460,7 +1460,72 @@ namespace Server.Bots
             // 新手装（Bound|Worthless 的 StartItem）同样永远卖不掉，上线顺手清标记（2026-11-18）。
             RepairStarterJunkFlags(log: true);
 
+            // P157（2026-12-07 用户定案）：**组队掉落改用「轮流自动分配」**。
+            //
+            // 背景：`GroupLootBagEnabled` 默认 true + `GroupLootMode` 默认 FreeForAll +
+            // `ItemTypes/Rarities` 默认空 → `MatchesGroupLootFilters` 永远 false →
+            // 组队掉落机制实际完全没生效，掉落是「谁捡归谁」，6 个队员会抢同一个。
+            //
+            // 现在：`BagEnabled=false`（共享池对假人无用，`TakeGroupLoot` 是客户端包）+
+            // `RoundRobin`（队长 `GroupMembers[0]` 自动发起 `StartInstantGroupLootShare`，
+            // 按 `AwardedWeight` 最少者轮流分配，直接 `GainItem` 进个人背包）。
+            ConfigureGroupLoot();
+
             EnterState(BotState.Idle, "刚上线，先站一会儿", TimeSpan.FromSeconds(SEnvir.Random.Next(2, 6)));
+        }
+
+        /// <summary>
+        /// 配置组队掉落分配（P157，2026-12-07 用户定案）。
+        /// <para>
+        /// `BagEnabled=false` + `RoundRobin`：队长（`GroupMembers[0]`）在掉落时自动
+        /// `StartInstantGroupLootShare`，按 `AwardedWeight` 最少者轮流分配，直接进个人背包。
+        /// </para>
+        /// <para>
+        /// 过滤：**排除药水 / 肉 / 卷 / 毒 / 符 / 金币**（这些走个人拾取，避免抢补给品）；
+        /// 其余类型全部纳入（装备 / 矿石 / 书 / 宝石 / 碎片等）。
+        /// </para>
+        /// </summary>
+        private void ConfigureGroupLoot()
+        {
+            CharacterInfo character = _player?.Character;
+
+            if (character == null) return;
+
+            character.GroupLootBagEnabled = false;
+            character.GroupLootMode = GroupLootMode.RoundRobin;
+
+            System.Text.StringBuilder types = new System.Text.StringBuilder();
+
+            foreach (ItemType type in Enum.GetValues<ItemType>())
+            {
+                if (type == ItemType.Nothing
+                    || type == ItemType.Consumable      // 药水
+                    || type == ItemType.Meat            // 肉
+                    || type == ItemType.Scroll          // 回城卷
+                    || type == ItemType.Poison          // 毒药粉
+                    || type == ItemType.Amulet          // 护身符
+                    || type == ItemType.Currency)       // 金币（引擎单独进货币表）
+                {
+                    continue;
+                }
+
+                if (types.Length > 0) types.Append(',');
+
+                types.Append(type.ToString());
+            }
+
+            character.GroupLootItemTypes = types.ToString();
+
+            System.Text.StringBuilder rarities = new System.Text.StringBuilder();
+
+            foreach (Rarity rarity in Enum.GetValues<Rarity>())
+            {
+                if (rarities.Length > 0) rarities.Append(',');
+
+                rarities.Append(rarity.ToString());
+            }
+
+            character.GroupLootRarities = rarities.ToString();
         }
 
 

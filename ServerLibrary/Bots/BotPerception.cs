@@ -794,6 +794,35 @@ namespace Server.Bots
         /// 等级达到阈值后，低价值杂物不再捡（见 <see cref="LootSelectiveLevel"/>）。
         /// </para>
         /// </summary>
+        /// <summary>
+        /// 拾取等级过滤的余量（P157，2026-12-07 用户定案）：低于「队伍最小等级 − 10」的物品不捡。
+        /// </summary>
+        private const int LevelFilterMargin = 10;
+
+        /// <summary>
+        /// 队伍最小等级（单刷 / 无队伍时返回自己的等级）。
+        /// <para>`PlayerObject.Bot` 是假人的 `BotBrain` 反向引用（`PlayerObject.cs:96`）。</para>
+        /// </summary>
+        private static int GetTeamMinLevel(PlayerObject player)
+        {
+            BotBrain brain = player?.Bot;
+
+            if (brain?.Team == null) return player?.Level ?? 0;
+
+            int min = int.MaxValue;
+
+            for (int i = 0; i < brain.Team.Members.Count; i++)
+            {
+                PlayerObject p = brain.Team.Members[i]?.Player;
+
+                if (p?.Character == null) continue;
+
+                if (p.Level < min) min = p.Level;
+            }
+
+            return min == int.MaxValue ? (player?.Level ?? 0) : min;
+        }
+
         public static bool IsWorthPickingUp(ItemObject item, PlayerObject player = null)
         {
             if (item?.Item?.Info == null) return false;
@@ -808,6 +837,23 @@ namespace Server.Bots
 
             // 货币直接进角色货币表，不占背包格 —— 必须捡。
             if (userItem.Info.ItemType == ItemType.Currency) return true;
+
+            // P157（2026-12-07 用户定案）：**低于队伍最小等级 10 级的物品不捡**。
+            //
+            // 理由：等级高了之后，深层图满地低等级装备，全捡会把背包塞满、
+            // 每次回城都要卖一堆不值钱的货。只捡「队伍里最低等级那个人还能用」的东西。
+            //
+            // 注意：`RequiredAmount` 只在 `RequiredType == Level` 时才是等级要求
+            //（`RequiredType` 还可能是职业/性别，那时 RequiredAmount 是别的含义）。
+            if (player != null
+                && userItem.Info.RequiredType == RequiredType.Level
+                && userItem.Info.RequiredAmount > 0)
+            {
+                int teamMinLevel = GetTeamMinLevel(player);
+
+                if (teamMinLevel > 0 && userItem.Info.RequiredAmount < teamMinLevel - LevelFilterMargin)
+                    return false;
+            }
 
             // 药要捡：回城买药要钱、要时间，路上捡到的先用着。
             if (userItem.Info.ItemType == ItemType.Consumable || userItem.Info.ItemType == ItemType.Meat)
