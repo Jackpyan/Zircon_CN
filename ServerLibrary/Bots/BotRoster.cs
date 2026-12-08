@@ -321,8 +321,14 @@ namespace Server.Bots
             _nightActive = false;
 
             BotOptions options = BotOptions.FromConfig();
-            int capacity = Math.Max(options.MaxOnline, options.TargetOnline);
-            capacity = Math.Max(0, Math.Min(capacity, 200));
+            // P158（2026-12-08 用户定案）：**档案池按「目标在线数」创建，去掉硬编码 200**。
+            //
+            // 现场：`BotTargetOnline=300`、`BotMaxOnline=3000`，但 `在线 179/200` ——
+            // 这里 `Math.Min(capacity, 200)` 把池子死卡在 200，配 300 也只建 200 个 Session。
+            //
+            // 现在：`min(TargetOnline, MaxOnline)`（MaxOnline 是安全上限，TargetOnline 是目标）。
+            int capacity = Math.Max(0, Math.Min(options.TargetOnline, options.MaxOnline));
+            capacity = Math.Max(1, capacity);
 
             for (int seq = 1; seq <= capacity; seq++)
                 Sessions.Add(new BotSession(BotProfile.Create(seq)));
@@ -529,8 +535,14 @@ namespace Server.Bots
         /// </summary>
         private static void EnsureCapacity(BotOptions options)
         {
-            int capacity = Math.Max(options.MaxOnline, options.TargetOnline);
-            capacity = Math.Max(0, Math.Min(capacity, 200));
+            // P158（2026-12-08 用户定案）：**档案池按「目标在线数」创建，去掉硬编码 200**。
+            //
+            // 现场：`BotTargetOnline=300`、`BotMaxOnline=3000`，但 `在线 179/200` ——
+            // 这里 `Math.Min(capacity, 200)` 把池子死卡在 200，配 300 也只建 200 个 Session。
+            //
+            // 现在：`min(TargetOnline, MaxOnline)`（MaxOnline 是安全上限，TargetOnline 是目标）。
+            int capacity = Math.Max(0, Math.Min(options.TargetOnline, options.MaxOnline));
+            capacity = Math.Max(1, capacity);
 
             while (Sessions.Count < capacity)
                 Sessions.Add(new BotSession(BotProfile.Create(Sessions.Count + 1)));

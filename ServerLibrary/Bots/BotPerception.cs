@@ -809,18 +809,11 @@ namespace Server.Bots
 
             if (brain?.Team == null) return player?.Level ?? 0;
 
-            int min = int.MaxValue;
+            // P158（2026-12-08 性能优化）：**走 BotTeam 的 30 秒缓存**。
+            // 本方法在 `FindNearestLoot` 的每个物品上都会调 → 每次遍历全队会打爆 CPU。
+            int cached = brain.Team.GetMinLevel();
 
-            for (int i = 0; i < brain.Team.Members.Count; i++)
-            {
-                PlayerObject p = brain.Team.Members[i]?.Player;
-
-                if (p?.Character == null) continue;
-
-                if (p.Level < min) min = p.Level;
-            }
-
-            return min == int.MaxValue ? (player?.Level ?? 0) : min;
+            return cached > 0 ? cached : (player?.Level ?? 0);
         }
 
         public static bool IsWorthPickingUp(ItemObject item, PlayerObject player = null)

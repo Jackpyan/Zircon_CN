@@ -142,6 +142,42 @@ namespace Server.Bots
         /// <summary>中途补给的检测节流（30 秒，避免每帧遍历成员）。</summary>
         public DateTime NextMidRestockCheckAt { get; set; }
 
+        /// <summary>队伍最小等级缓存（P158，2026-12-08 性能优化）。</summary>
+        private int _cachedMinLevel;
+
+        /// <summary>缓存的下次刷新时刻（30 秒）。</summary>
+        private DateTime _cachedMinLevelAt;
+
+        /// <summary>
+        /// 队伍最小等级（**30 秒缓存**，P158 性能优化）。
+        /// <para>
+        /// 原来 `BotPerception.GetTeamMinLevel` 每次都遍历全队，而它在
+        /// `FindNearestLoot` 的**每个物品**上都会被调（102 假人 × 30 物品 × 6 人
+        /// ≈ 110 万次/秒）→ 168 个假人就 87% CPU。等级变化以分钟计，30 秒缓存足够。
+        /// </para>
+        /// </summary>
+        public int GetMinLevel()
+        {
+            if (SEnvir.Now < _cachedMinLevelAt) return _cachedMinLevel;
+
+            _cachedMinLevelAt = SEnvir.Now.AddSeconds(30);
+
+            int min = int.MaxValue;
+
+            for (int i = 0; i < Members.Count; i++)
+            {
+                PlayerObject p = Members[i]?.Player;
+
+                if (p?.Character == null) continue;
+
+                if (p.Level < min) min = p.Level;
+            }
+
+            _cachedMinLevel = min == int.MaxValue ? 0 : min;
+
+            return _cachedMinLevel;
+        }
+
         /// <summary>
         /// 「本次集合是中途补给引起的」标记（P151，2026-12-05）。
         /// <para>

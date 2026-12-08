@@ -109,9 +109,6 @@ namespace Server.Bots
         /// <summary>「本片清完换点」的时间采样节流（P135：每 5 秒一次，不是每帧）。</summary>
         private DateTime _advanceEmptyCheckAt;
 
-        /// <summary>「补给诊断」的下次打印时刻（P152，验证完删）。</summary>
-        private DateTime _restockProbeAt;
-
 
 
 
@@ -645,29 +642,7 @@ namespace Server.Bots
                 case TeamAssembleStep.Restocking:
                 {
                     // 补给仍走既有买药流程（走 NPC、买红蓝药与回城卷），但**由组队流程决定何时启动**。
-                    //
-                    // P152 诊断（2026-12-06 用户要求，**验证完删除**）：
-                    // 现场矛盾 —— 02:12:32 `集合完成（6/6 人）` 时，祝黑娆（法师）蓝药 **0**，
-                    // 但 `NeedTeamRestock` 对「法师蓝 < 20」应返回 true（不完成）。
-                    // 这里每 30 秒打印一次判定所需的全部输入，确认是哪一项与钩子读数不一致。
-                    bool needRestock = NeedTeamRestock();
-
-                    if (SEnvir.Now >= _restockProbeAt)
-                    {
-                        _restockProbeAt = SEnvir.Now.AddSeconds(30);
-
-                        BotLog.Info(Profile.Seq, string.Format(
-                            "[补给诊断] 职业={0} Lv{1} 红={2} 蓝={3} 卷={4} 空格={5} Need={6} State={7} 同图队长={8}",
-                            _player.Class, _player.Level,
-                            BotActions.CountPotion(_player, Stat.Health),
-                            BotActions.CountPotion(_player, Stat.Mana),
-                            BotActions.CountTownScroll(_player),
-                            BotPerception.FreeInventorySlots(_player),
-                            needRestock, State,
-                            team.Leader?.Player?.CurrentMap == _player.CurrentMap));
-                    }
-
-                    if (!needRestock)
+                    if (!NeedTeamRestock())
                     {
                         _teamStep = TeamAssembleStep.Waiting;
 
@@ -2286,63 +2261,6 @@ namespace Server.Bots
 
                     return true;
                 }
-            }
-
-            // P148 诊断（2026-12-05 用户要求，**验证完删除**）：
-            // 记录**本队全部成员**的红/蓝/毒/符/回城卷/背包空格。
-            // 只在「任一队员低于补给阈值」时打印（60 秒节流），正常时不产生日志。
-            //
-            // 阈值与补给触发一致：红 <20、蓝 <20（法师/道士）、毒/符 <1000（AmmoRestockLow）。
-            if (SEnvir.Now >= team.NextMemberSupplyProbeAt)
-            {
-                team.NextMemberSupplyProbeAt = SEnvir.Now.AddSeconds(60);
-
-                bool anyLow = false;
-                System.Text.StringBuilder sb = new System.Text.StringBuilder();
-
-                foreach (BotBrain m in team.Members)
-                {
-                    PlayerObject p = m?.Player;
-
-                    if (p == null) continue;
-
-                    int hp = BotActions.CountPotion(p, Stat.Health);
-                    int mp = BotActions.CountPotion(p, Stat.Mana);
-                    int poison = BotSkills.CountAmmoStock(p, EquipmentSlot.Poison);
-                    int amulet = BotSkills.CountAmmoStock(p, EquipmentSlot.Amulet);
-                    int scroll = BotActions.CountTownScroll(p);
-                    int slots = BotPerception.FreeInventorySlots(p);
-
-                    bool ranged = p.Class == MirClass.Wizard || p.Class == MirClass.Taoist;
-
-                    // P148 修正（2026-12-05 数据实测）：**毒/符只对道士有意义**。
-                    // 首轮 35 条数据里，法师/战士/刺客 全是「毒0 符0」→ 被误判为低 →
-                    // 每队每分钟都打一条（其实他们根本不用护身符）。
-                    // `AmmoCost` 表里消耗护身符/毒药的技能**全是道士的**（见 BotSkills.cs:68）。
-                    bool usesAmmo = p.Class == MirClass.Taoist;
-
-                    if (hp < 20
-                        || (ranged && mp < 20)
-                        || (usesAmmo && (poison < 1000 || amulet < 1000)))
-                    {
-                        anyLow = true;
-                    }
-
-                    string cls = p.Class switch
-                    {
-                        MirClass.Warrior => "战士",
-                        MirClass.Wizard => "法师",
-                        MirClass.Taoist => "道士",
-                        MirClass.Assassin => "刺客",
-                        _ => p.Class.ToString(),
-                    };
-
-                    sb.Append(string.Format("{0}({1} Lv{2}) 红{3} 蓝{4} 毒{5} 符{6} 卷{7} 空格{8}｜",
-                        p.Name, cls, p.Level, hp, mp, poison, amulet, scroll, slots));
-                }
-
-                if (anyLow)
-                    BotLog.Info(Profile.Seq, string.Format("[队伍补给] T{0} {1}", team.Number, sb));
             }
 
             // 2026-11-27 用户定案：**进入洞穴区（目标图及其相邻层）就必须等齐**。

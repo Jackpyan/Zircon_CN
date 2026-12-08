@@ -696,9 +696,6 @@ namespace Server.Bots
         /// <summary>「免疫换目标」日志节流（P147-C）。</summary>
         private DateTime _nextImmuneSwitchLog;
 
-        /// <summary>「补给阶段」诊断的下次打印时刻（P153，验证完删）。</summary>
-        private DateTime _restockStageProbeAt;
-
 
         /// <summary>
         /// 选点诊断（P133，2026-12-03 用户要求，**验证完删除**）：
@@ -8071,21 +8068,6 @@ namespace Server.Bots
                 return;
             }
 
-            // P153 诊断（2026-12-06 用户要求，**验证完删除**）：
-            // 现场：BOT#60 红药 9→750（补上了），但回城卷 0→0（应该到 12）。
-            // 这里在「准备结束补给」这一刻打印阶段位与卷相关判据，确认是
-            // ① `options.RestockBuyTownScroll` 为 0 ② `_restockStage` 卡在 Potion ③ 别的。
-            if (SEnvir.Now >= _restockStageProbeAt)
-            {
-                _restockStageProbeAt = SEnvir.Now.AddSeconds(30);
-
-                BotLog.Info(Profile.Seq, string.Format(
-                    "[补给阶段] 职业={0} Stage={1} 卷配置={2} 现有卷={3} 金币={4} ShouldBuyScroll={5} ShouldBuyAmmo={6}",
-                    _player.Class, _restockStage, options.RestockBuyTownScroll,
-                    BotActions.CountTownScroll(_player), gold,
-                    ShouldBuyTownScroll(), ShouldBuyAmmo()));
-            }
-
             FinishRestock(string.Format("补给结束：红 {0} 蓝 {1}，金币 {2}",
                 BotActions.CountPotion(_player, Stat.Health),
                 BotActions.CountPotion(_player, Stat.Mana), gold));
@@ -8423,9 +8405,14 @@ namespace Server.Bots
 
             if (options.RestockBuyTownScroll <= 0) return false;
 
+            // P158（2026-12-08 用户定案）：**25 级前只买 10 张**（新号负重不够 50 张）。
+            int target = _player.Level < 25
+                ? Math.Min(10, options.RestockBuyTownScroll)
+                : options.RestockBuyTownScroll;
+
             int have = BotActions.CountTownScroll(_player);
 
-            if (have >= options.RestockBuyTownScroll) return false;
+            if (have >= target) return false;
 
             // 留够买药的钱之后再买卷：卷比药贵（500 vs 80），不能让卷把买药的钱花光。
             // 这里用 500 作门槛（12 个杂货商里 11 个是这个价，炼狱岛是 1000）；
